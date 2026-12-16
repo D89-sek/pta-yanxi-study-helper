@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PTA 学习辅助｜言溪题库参考面板
 // @namespace    https://tk.enncy.cn/
-// @version      1.4.0
+// @version      1.5.0
 // @description  在 PTA 题目页一次提取多道题目，支持逐题查看、编辑、批量查询，并把识别到的参考内容自动填充到页面；不会自动提交。
 // @author       Local
 // @match        https://pintia.cn/*
@@ -27,6 +27,7 @@
     position: "pta_yanxi_study_helper_position_v1",
     open: "pta_yanxi_study_helper_open_v1",
     autofill: "pta_yanxi_study_helper_autofill_v1",
+    sound: "pta_yanxi_study_helper_sound_v1",
   };
 
   const API_URL = "https://tk.enncy.cn/query";
@@ -43,6 +44,7 @@
   let busyMode = "";
   let batchCancelRequested = false;
   let activeBatchTotal = 0;
+  let completionAudioContext = null;
 
   const questionDrafts = new Map();
   const selectedQuestionIds = new Set();
@@ -725,7 +727,7 @@
       .question-state.ok { color: #15803d; font-weight: 600; }
       .question-state.warn { color: #b45309; font-weight: 600; }
       .question-state.error { color: #b91c1c; font-weight: 600; }
-      .question-tools { display: flex; gap: 4px; }
+      .question-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
       .question-tools .small-button {
         height: 25px;
         padding: 0 7px;
@@ -794,6 +796,10 @@
         border: 1px solid #99f6e4;
         border-radius: 8px;
         font-size: 11.5px;
+      }
+      .sound-row {
+        background: #f5f3ff;
+        border-color: #ddd6fe;
       }
       .autofill-check {
         display: flex;
@@ -955,6 +961,7 @@
             <div class="question-tools">
               <button class="small-button" id="select-all" type="button">全选</button>
               <button class="small-button" id="select-none" type="button">全不选</button>
+              <button class="small-button" id="select-tail" type="button" title="只勾选当前题目及其后的题目">从此题到末尾</button>
             </div>
           </div>
           <div class="question-list" id="question-list" aria-label="已读取的题目列表"></div>
@@ -984,6 +991,14 @@
             <span>查询成功后自动填充到页面</span>
           </label>
           <button class="small-button" id="fill-page" type="button" disabled>填充当前题</button>
+        </div>
+
+        <div class="autofill-row sound-row">
+          <label class="autofill-check">
+            <input id="completion-sound" type="checkbox" checked>
+            <span>查询结束后播放“叮叮”提示音</span>
+          </label>
+          <button class="small-button" id="test-sound" type="button">试听</button>
         </div>
 
         <div class="status" id="status" role="status" aria-live="polite">准备就绪。请先确认题目和 Token。</div>
@@ -1018,6 +1033,7 @@
   const questionList = $("#question-list");
   const selectAllButton = $("#select-all");
   const selectNoneButton = $("#select-none");
+  const selectTailButton = $("#select-tail");
   const reloadButton = $("#reload");
   const askButton = $("#ask");
   const askAllButton = $("#ask-all");
@@ -1025,6 +1041,8 @@
   const clearButton = $("#clear");
   const autoFillCheckbox = $("#autofill");
   const fillButton = $("#fill-page");
+  const completionSoundCheckbox = $("#completion-sound");
+  const testSoundButton = $("#test-sound");
   const collapseButton = $("#collapse");
   const closeButton = $("#close");
   const statusNode = $("#status");
@@ -1036,6 +1054,7 @@
 
   tokenInput.value = String(GM_getValue(STORAGE.token, "") || "");
   autoFillCheckbox.checked = Boolean(GM_getValue(STORAGE.autofill, true));
+  completionSoundCheckbox.checked = Boolean(GM_getValue(STORAGE.sound, true));
 
   let currentPosition = null;
   let dragState = null;
@@ -1085,6 +1104,67 @@
       count > 12000
         ? "题干较长，可能触发接口长度限制；建议只保留题干、输入输出格式和必要样例。"
         : "";
+  }
+
+  function getCompletionAudioContext() {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return null;
+    if (!completionAudioContext || completionAudioContext.state === "closed") {
+      completionAudioContext = new AudioContextClass();
+    }
+    return completionAudioContext;
+  }
+
+  function primeCompletionSound() {
+    if (!completionSoundCheckbox.checked) return null;
+    const context = getCompletionAudioContext();
+    if (context?.state === "suspended" && typeof context.resume === "function") {
+      try {
+        context.resume()?.catch?.(() => {});
+      } catch {
+        // 浏览器拒绝提前激活音频时，后续播放会自动尝试恢复。
+      }
+    }
+    return context;
+  }
+
+  function playCompletionSound() {
+    if (!completionSoundCheckbox.checked) return false;
+    const context = primeCompletionSound();
+    if (!context) return false;
+    if (context.state === "suspended" && typeof context.resume === "function") {
+      try {
+        context.resume()?.catch?.(() => {});
+      } catch {
+        // 播放仍会继续尝试；不支持 Web Audio 时静默忽略。
+      }
+    }
+
+    const startAt = Number(context.currentTime) || 0;
+    const notes = [
+      { frequency: 880, offset: 0, duration: 0.13 },
+      { frequency: 1174.66, offset: 0.16, duration: 0.2 },
+    ];
+    try {
+      for (const note of notes) {
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        const noteStart = startAt + note.offset;
+        const noteEnd = noteStart + note.duration;
+        oscillator.type = "sine";
+        oscillator.frequency.setValueAtTime(note.frequency, noteStart);
+        gain.gain.setValueAtTime(0.0001, noteStart);
+        gain.gain.exponentialRampToValueAtTime(0.12, noteStart + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, noteEnd);
+        oscillator.connect(gain);
+        gain.connect(context.destination);
+        oscillator.start(noteStart);
+        oscillator.stop(noteEnd + 0.03);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function clearAnswer() {
@@ -1163,8 +1243,11 @@
     selectAllButton.disabled =
       isBusy || selectedCount === extractedQuestions.length;
     selectNoneButton.disabled = isBusy || selectedCount === 0;
+    selectTailButton.disabled = isBusy || !activeQuestionId;
     copyButton.disabled = !lastAnswer || busyMode === "single";
     autoFillCheckbox.disabled = isBusy;
+    completionSoundCheckbox.disabled = isBusy;
+    testSoundButton.disabled = isBusy;
     const canFillActive = Boolean(
       !isBusy &&
         activeQuestionId &&
@@ -2297,6 +2380,7 @@
       return;
     }
 
+    primeCompletionSound();
     rememberActiveDraft();
     const activeQuestion =
       extractedQuestions.find((item) => item.id === activeQuestionId) || null;
@@ -2380,6 +2464,7 @@
     busyMode = "";
     renderQuestionList();
     refreshActionState();
+    playCompletionSound();
   }
 
   function wait(milliseconds) {
@@ -2415,6 +2500,7 @@
       return;
     }
 
+    primeCompletionSound();
     clearAnswer();
     busyMode = "batch";
     batchCancelRequested = false;
@@ -2546,6 +2632,7 @@
       if (displayedResults.length) renderResults();
       renderQuestionList();
       refreshActionState();
+      playCompletionSound();
     }
   }
 
@@ -2685,6 +2772,27 @@
     renderQuestionList();
   });
 
+  selectTailButton.addEventListener("click", () => {
+    if (busyMode) return;
+    const startIndex = extractedQuestions.findIndex(
+      (question) => question.id === activeQuestionId
+    );
+    if (startIndex < 0) {
+      setStatus("请先在题目列表中打开一道题，再点击“从此题到末尾”。", "error");
+      return;
+    }
+    const tail = extractedQuestions.slice(startIndex);
+    selectedQuestionIds.clear();
+    for (const question of tail) selectedQuestionIds.add(question.id);
+    renderQuestionList();
+    setStatus(
+      startIndex === 0
+        ? `已选择“${tail[0].title}”到末尾，共 ${tail.length} 道题。`
+        : `已选择“${tail[0].title}”到末尾，共 ${tail.length} 道题；前面的 ${startIndex} 道题已取消勾选，不会再次查询。`,
+      "ok"
+    );
+  });
+
   askButton.addEventListener("click", askBank);
   askAllButton.addEventListener("click", askSelected);
   autoFillCheckbox.addEventListener("change", () => {
@@ -2695,6 +2803,22 @@
         : "已关闭自动填充：仍可查询后点击“填充当前题”。",
       "info"
     );
+  });
+  completionSoundCheckbox.addEventListener("change", () => {
+    GM_setValue(STORAGE.sound, completionSoundCheckbox.checked);
+    if (completionSoundCheckbox.checked) primeCompletionSound();
+    setStatus(
+      completionSoundCheckbox.checked
+        ? "已开启：查询或批量任务结束时会播放“叮叮”提示音。"
+        : "已关闭查询结束提示音。",
+      "info"
+    );
+  });
+  testSoundButton.addEventListener("click", () => {
+    primeCompletionSound();
+    if (!playCompletionSound()) {
+      setStatus("当前浏览器不支持播放提示音。", "error");
+    }
   });
   fillButton.addEventListener("click", fillCurrentQuestion);
   clearButton.addEventListener("click", () => {
