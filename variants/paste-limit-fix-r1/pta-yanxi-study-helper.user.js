@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         PTA 学习辅助｜言溪题库参考面板（粘贴限制修复增强版 R1）
+// @name         PTA 学习辅助｜言溪题库参考面板（R1.1 裸代码提取修复）
 // @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/paste-limit-fix-r1
-// @version      1.0.0-r1
-// @description  独立变体 R1：在 PTA 题目页提取题目并查询、自动填充参考内容；以 CodeMirror 文档事务绕过单次输入长度回滚，属于“粘贴限制修复增强版”，不是主线 v1.x 的迭代。不会自动提交。
+// @version      1.0.1-r1.1
+// @description  R1.1 补丁：修复 AI 返回无 Markdown 围栏的纯文本代码时无法提取并写入编辑器的问题；保留 CodeMirror 文档事务绕过单次输入长度回滚。不会自动提交。
 // @author       Local
 // @match        https://pintia.cn/*
 // @match        https://www.pintia.cn/*
@@ -2015,22 +2015,226 @@
     };
   }
 
+  function normalizeCodeNewlines(value) {
+    return String(value ?? "").replace(/\r\n?/g, "\n");
+  }
+
+  function trimBlankLines(lines) {
+    let start = 0;
+    let end = lines.length;
+    while (start < end && !lines[start].trim()) start += 1;
+    while (end > start && !lines[end - 1].trim()) end -= 1;
+    return lines.slice(start, end).join("\n");
+  }
+
+  function stripFenceIndent(line, count) {
+    let index = 0;
+    while (index < count && line[index] === " ") index += 1;
+    return line.slice(index);
+  }
+
   function extractFencedCodeBlocks(raw) {
+    const lines = normalizeCodeNewlines(raw).split("\n");
     const blocks = [];
-    const pattern = /```(?:[^\n`]*)\n([\s\S]*?)```/g;
-    for (const match of String(raw || "").replace(/\r/g, "").matchAll(pattern)) {
-      const code = match[1].trim();
-      if (code) blocks.push(code);
+    let fence = null;
+    let buffer = [];
+
+    for (const line of lines) {
+      if (!fence) {
+        const opening = line.match(/^([ ]{0,3})(`{3,}|~{3,})(.*)$/);
+        if (!opening) continue;
+        // 反引号围栏的信息串中不能再出现反引号；否则它是普通行内文本。
+        if (opening[2][0] === "`" && opening[3].includes("`")) continue;
+        fence = {
+          character: opening[2][0],
+          length: opening[2].length,
+          indent: opening[1].length,
+        };
+        buffer = [];
+        continue;
+      }
+
+      const closing = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (
+        closing &&
+        closing[1][0] === fence.character &&
+        closing[1].length >= fence.length
+      ) {
+        const code = trimBlankLines(buffer);
+        if (code.trim()) blocks.push(code);
+        fence = null;
+        buffer = [];
+      } else {
+        buffer.push(stripFenceIndent(line, fence.indent));
+      }
     }
     return blocks;
   }
 
-  function looksLikeCode(text) {
-    return (
-      /#include\s*<|using\s+namespace|public\s+static|int\s+main\s*\(|def\s+\w+\s*\(|class\s+\w+|function\s+\w+\s*\(|SELECT\s+.+\s+FROM|\{[\s\S]*\}/i.test(
+  // 将无围栏回复中的说明文字和代码行分开。AI 搜题有时只返回自然语言
+  // 开场白加数行代码，并不提供 Markdown 或 HTML 代码块。
+  function classifyUnfencedLine(line) {
+    const text = String(line || "").trim();
+    if (!text) return "blank";
+    if (/^#!\/[^\s]+(?:\s|$)/.test(text)) return "code";
+    if (/^(?:\/\/|\/\*|\*\/|\*|<!--|--(?:\s|$)|;)/.test(text)) {
+      return "comment";
+    }
+    if (/^#(?!\s*(?:include|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error)\b)/.test(text)) {
+      return "comment";
+    }
+    if (/^#\s*(?:include|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error)\b/.test(text)) {
+      return "code";
+    }
+
+    // Python、JavaScript 等语言的导入、函数、类与装饰器。
+    if (
+      /^(?:from\s+[\w.]+\s+import\s+|import\s+(?:[\w.*]+|["'{])|(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(|class\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s*:|@[A-Za-z_][\w.]*(?:\([^)]*\))?$)/.test(
         text
       )
+    ) {
+      return "code";
+    }
+    if (
+      /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*\s*\(|^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=/.test(
+        text
+      )
+    ) {
+      return "code";
+    }
+
+    // C、C++、Java、C# 等语言的类型声明与函数定义。
+    if (
+      /^(?:(?:public|private|protected|static|final|abstract|synchronized|native|virtual|inline|friend|extern|constexpr|const|volatile|register|unsigned|signed|long|short)\s+)*(?:class|struct|interface|enum|record|union|namespace)\s+[A-Za-z_]\w*/.test(
+        text
+      ) ||
+      /^(?:(?:public|private|protected|static|final|abstract|synchronized|native|virtual|inline|friend|extern|constexpr|const|volatile|register|unsigned|signed|long|short)\s+)*(?:void|int|char|float|double|bool|boolean|byte|size_t|string|auto)\s+\*?[A-Za-z_]\w*\s*(?:\([^;]*\)|\[[^\]]*\]|=[^=]|,|;|\{)/.test(
+        text
+      ) ||
+      /^(?:typedef\b|using\s+\w+\s*=|(?:template\s*<.*>\s*)?namespace\s+\w+\s*\{)/.test(
+        text
+      )
+    ) {
+      return "code";
+    }
+
+    // 控制流必须带有代码标点，避免把自然的英文句子误认成代码。
+    if (
+      /^(?:if|elif|else\s+if|while|for|switch|catch|with|except)\b.*(?:[:{]|[)]\s*\{?)\s*$/.test(
+        text
+      ) ||
+      /^(?:else|try|finally|do)\s*[:{]?$/.test(text) ||
+      /^(?:case\s+.+:|default\s*:)/.test(text)
+    ) {
+      return "code";
+    }
+    if (
+      /^(?:return|throw|raise|yield|assert|del)\b\s*(?:$|[;(]|[-+]?\d|None\b|null\b|true\b|false\b|new\b|this\b|[A-Za-z_$][\w$.[\]]*\s*(?:[(\[+\-*/%<>=!&|]|;|$))/.test(
+        text
+      ) ||
+      /^(?:break|continue|pass)(?:;|$)/.test(text) ||
+      /^(?:global|nonlocal)\s+[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*\s*$/.test(
+        text
+      )
+    ) {
+      return "code";
+    }
+
+    // 普通函数调用与常见输入输出语句，包括本题的 input()/print()。
+    if (
+      /^(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*\s*\([\s\S]*\)\s*;?$/.test(
+        text
+      ) ||
+      /^(?:std::)?(?:cout|cin|cerr)\s*(?:<<|>>)/.test(text) ||
+      /^(?:System\.out|console|document|process|Math|JSON)\./.test(text)
+    ) {
+      return "code";
+    }
+
+    // 赋值、增量赋值与带下标的赋值（支持 Python 常见的 Unicode 标识符）。
+    if (
+      /^[A-Za-z_$\u0080-\uffff][\w$\u0080-\uffff]*(?:\[[^\]]+\]|\.[\w$]+)*\s*(?:\+=|-=|\*=|\/=|%=|\/\/=|\*\*=|&=|\|=|\^=|>>=|<<=|=(?!=|>))/.test(
+        text
+      ) ||
+      /^[A-Za-z_$\u0080-\uffff][\w$\u0080-\uffff]*(?:\s*,\s*[A-Za-z_$\u0080-\uffff][\w$\u0080-\uffff]*)+\s*=(?!=)/.test(
+        text
+      )
+    ) {
+      return "code";
+    }
+
+    // SQL、HTML 与简单的 CSS 规则。
+    if (
+      /^(?:WITH|SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+(?:TABLE|VIEW|INDEX|DATABASE)|ALTER\s+TABLE|DROP\s+(?:TABLE|VIEW|INDEX|DATABASE)|FROM|WHERE|JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|INNER\s+JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION(?:\s+ALL)?|VALUES)\b/i.test(
+        text
+      ) ||
+      /^<\/?[A-Za-z][^>]*>$/.test(text) ||
+      /^[.#]?[A-Za-z][\w-]*(?:\s*[,>+~]\s*[.#]?[A-Za-z][\w-]*)*\s*\{\s*$/.test(
+        text
+      ) ||
+      /^[A-Za-z-]+\s*:\s*[^;]+;\s*$/.test(text)
+    ) {
+      return "code";
+    }
+
+    if (/[;{}]\s*$/.test(text) && !/[。！？]$/.test(text)) return "code";
+    if (/^[)\]}]+[;,]?$/.test(text)) return "code";
+    return "text";
+  }
+
+  function isCodeContinuation(line, previousLine) {
+    const text = String(line || "").trim();
+    if (!text) return true;
+    if (/^[ ]{2,}\S/.test(line)) return true;
+    if (/^(?:\.|&&|\|\||[+\-*/%|&^])/.test(text)) return true;
+    if (/^[)\]}]+[;,]?$/.test(text)) return true;
+    return /[(\[{,=+\-*/%&|?:\\]\s*$/.test(
+      String(previousLine || "").trimEnd()
     );
+  }
+
+  function extractUnfencedCodeBlocks(raw) {
+    const lines = normalizeCodeNewlines(raw).split("\n");
+    const candidates = [];
+    let current = null;
+    let pending = [];
+
+    const finishCurrent = () => {
+      if (!current) return;
+      const code = trimBlankLines(current);
+      if (code) candidates.push(code);
+      current = null;
+    };
+
+    for (const line of lines) {
+      const kind = classifyUnfencedLine(line);
+      if (!current) {
+        if (kind === "code") {
+          current = pending.concat(line);
+          pending = [];
+        } else if (kind === "comment" || kind === "blank") {
+          pending.push(line);
+        } else {
+          pending = [];
+        }
+        continue;
+      }
+
+      const previousLine = current[current.length - 1] || "";
+      if (
+        kind === "code" ||
+        kind === "comment" ||
+        kind === "blank" ||
+        isCodeContinuation(line, previousLine)
+      ) {
+        current.push(line);
+      } else {
+        finishCurrent();
+        pending = [];
+      }
+    }
+    finishCurrent();
+    return candidates;
   }
 
   function extractPlainFillValue(rawAnswer) {
@@ -2452,7 +2656,10 @@
       };
     }
 
-    const blocks = extractFencedCodeBlocks(rawAnswer);
+    const fencedBlocks = extractFencedCodeBlocks(rawAnswer);
+    const blocks = fencedBlocks.length
+      ? fencedBlocks
+      : extractUnfencedCodeBlocks(rawAnswer);
     if (blocks.length && blocks.length !== editors.length && editors.length > 1) {
       return {
         ok: false,
@@ -2466,16 +2673,10 @@
           ? [blocks.slice().sort((a, b) => b.length - a.length)[0]]
           : blocks;
     } else {
-      const raw = String(rawAnswer || "")
-        .replace(/^(?:参考答案|正确答案|答案)\s*[:：]\s*/i, "")
-        .trim();
-      if (!looksLikeCode(raw)) {
-        return {
-          ok: false,
-          message: "参考内容中没有可识别的代码块，未写入代码编辑器",
-        };
-      }
-      codeValues = [raw];
+      return {
+        ok: false,
+        message: "参考内容中没有可识别的代码，未写入代码编辑器",
+      };
     }
     if (codeValues.length !== editors.length) {
       return {
