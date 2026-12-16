@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         PTA 学习辅助｜言溪题库参考面板
 // @namespace    https://tk.enncy.cn/
-// @version      1.5.0
-// @description  在 PTA 题目页一次提取多道题目，支持逐题查看、编辑、批量查询，并把识别到的参考内容自动填充到页面；不会自动提交。
+// @version      1.6.0
+// @description  在 PTA 题目页一次提取多道题目，支持逐题查看、编辑、批量查询和自动填充；编程题按左右区域隔离，并用不触发粘贴的分段输入写入代码。不会自动提交。
 // @author       Local
 // @match        https://pintia.cn/*
 // @match        https://www.pintia.cn/*
@@ -96,8 +96,47 @@
     if (typeId === "1") return "judgement";
     if (typeId === "2") return "single";
     if (typeId === "3") return "multiple";
-    if (typeId === "7" || typeId === "10") return "unknown";
+    if (typeId === "7") return "programming";
+    if (typeId === "10") return "function";
     return "unknown";
+  }
+
+  function isOwnPanelNode(element) {
+    return Boolean(element?.closest?.("#pta-yanxi-study-helper-host"));
+  }
+
+  // CodeMirror 6 的可编辑层是 .cm-content；题目样例里的同名节点是只读的。
+  // 只把当前可编辑的代码层当作答题区，避免把样例代码误判成答案。
+  function isCodeEditorSurface(element) {
+    if (!(element instanceof Element)) return false;
+    if (element.getAttribute("contenteditable") !== "true") return false;
+    return Boolean(
+      element.classList.contains("cm-content") ||
+        element.classList.contains("CodeMirror-code") ||
+        element.closest(".cm-editor,.CodeMirror,.monaco-editor")
+    );
+  }
+
+  function getEditableCodeSurfaces(scope = document) {
+    if (!scope || typeof scope.querySelectorAll !== "function") return [];
+    return Array.from(scope.querySelectorAll('[contenteditable="true"]')).filter(
+      (element) =>
+        isCodeEditorSurface(element) &&
+        isVisible(element) &&
+        element.getAttribute("aria-readonly") !== "true" &&
+        !element.closest(".cm-tooltip,.cm-panels,.monaco-editor .suggest-widget") &&
+        !isOwnPanelNode(element)
+    );
+  }
+
+  function containsEditableCodeSurface(node) {
+    return getEditableCodeSurfaces(node).length > 0;
+  }
+
+  function containsSeparatedAnswerSurface(node, anchor) {
+    return getEditableCodeSurfaces(node).some((editor) =>
+      horizontallyBeside(anchor, editor)
+    );
   }
 
   // 编程题/函数题：从“输入格式”“输入样例”等标题向上寻找最小的题目容器。
@@ -128,18 +167,30 @@
 
   function markedProblemRootFromAnchor(anchor) {
     let node = anchor.parentElement;
+    let safeRoot = null;
     for (let depth = 0; node && depth < 11; depth += 1, node = node.parentElement) {
+      // 左右分栏时，答案编辑器在题目右侧。一旦爬到同时包含编辑器和
+      // 题干的共同祖先就必须停止，不能把整张答题页当成题目。
+      if (containsSeparatedAnswerSurface(node, anchor)) break;
+      if (node.tagName === "BODY" || node.tagName === "HTML" || node.id === "exam-app") {
+        break;
+      }
       const text = node.innerText || "";
-      if (text.length <= 40 || text.length > 60000) continue;
+      if (text.length > 60000) break;
+      if (text.length <= 40) continue;
       const hasLimits =
         text.includes("分数") ||
         text.includes("代码长度限制") ||
         text.includes("时间限制") ||
         text.includes("函数接口定义") ||
         text.includes("裁判测试程序样例");
-      if (markerCount(text) >= 2 && hasLimits) return node;
+      if (markerCount(text) < 2) continue;
+      if (hasLimits) return node;
+      // 资源限制有时在左栏外层底栏。记住不越过编辑器的最大安全容器，
+      // 找不到限制信息时仍只返回左侧题目区域。
+      if (node.tagName !== "MAIN") safeRoot = node;
     }
-    return null;
+    return safeRoot;
   }
 
   function findMarkedProblemRoots() {
@@ -175,6 +226,10 @@
     for (const titleNode of titleNodes) {
       let node = titleNode;
       for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
+        if (containsSeparatedAnswerSurface(node, titleNode)) break;
+        if (node.tagName === "BODY" || node.tagName === "HTML" || node.id === "exam-app") {
+          break;
+        }
         const text = node.innerText || "";
         if (text.length > 60000) break;
         if (markerCount(text) >= 1 && text.length > 80) {
@@ -186,9 +241,51 @@
     return documentOrderSort(roots);
   }
 
+  function findSemanticProblemRoots() {
+    const roots = [];
+    const markdownBlocks = Array.from(
+      document.querySelectorAll(".rendered-markdown")
+    ).filter((node) => isVisible(node) && !isOwnPanelNode(node));
+
+    for (const block of markdownBlocks) {
+      if (containsEditableCodeSurface(block)) continue;
+      let text = block.innerText || "";
+      if (text.length < 80 || markerCount(text) < 1) continue;
+
+      let candidate = block;
+      let node = block.parentElement;
+      for (let depth = 0; node && depth < 10; depth += 1, node = node.parentElement) {
+        if (
+          !isVisible(node) ||
+          node.tagName === "MAIN" ||
+          node.tagName === "BODY" ||
+          node.tagName === "HTML" ||
+          node.id === "exam-app" ||
+          containsSeparatedAnswerSurface(node, block)
+        ) {
+          break;
+        }
+        const parentText = node.innerText || "";
+        if (parentText.length > 60000) break;
+        candidate = node;
+        if (
+          parentText.includes("代码长度限制") ||
+          parentText.includes("时间限制") ||
+          parentText.includes("分数")
+        ) {
+          break;
+        }
+      }
+      addUniqueRoot(roots, candidate);
+    }
+    return documentOrderSort(roots);
+  }
+
   function findWrittenProblemRoots() {
     const markedRoots = findMarkedProblemRoots();
-    return markedRoots.length ? markedRoots : findLegacyProblemRoots();
+    if (markedRoots.length) return markedRoots;
+    const legacyRoots = findLegacyProblemRoots();
+    return legacyRoots.length ? legacyRoots : findSemanticProblemRoots();
   }
 
   function visibleTextFromNode(root) {
@@ -1011,7 +1108,7 @@
           <div class="answer-summary" id="answer-summary" hidden></div>
           <div class="answer-list" id="answer-list"></div>
         </div>
-        <div class="footer-note">参考内容可能不完整或有误。脚本只在你查询或点击“填充当前题”时修改页面作答内容，不会点击提交；填充后请自行核对再提交。</div>
+        <div class="footer-note">参考内容可能不完整或有误。脚本只在你查询或点击“填充当前题”时修改页面作答内容：编程题使用不触发粘贴的分段输入，其他题使用普通填充；不会点击提交，请自行核对后再提交。</div>
       </div>
     </section>
   `;
@@ -1195,6 +1292,8 @@
         single: "单选题",
         multiple: "多选题",
         judgement: "判断题",
+        programming: "编程题",
+        function: "函数题",
         unknown: "编程/综合题",
       }[type] || "题目"
     );
@@ -1954,6 +2053,104 @@
     element.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
+  function compactCodeText(text) {
+    return String(text || "").replace(/[\s\u200b\u200c\u200d\ufeff]+/g, "");
+  }
+
+  // 编程题不再派发 paste 事件。execCommand("insertText") 走浏览器原生文本输入
+  // 管线，CodeMirror 会把它当作普通 insertText 同步到内部文档；若站点限制单次
+  // 插入长度，就自适应缩小块大小，仍不接受时明确失败，不回退到粘贴。
+  function setCodeEditorValueByInput(editor, value) {
+    const raw = String(value ?? "");
+    const expected = compactCodeText(raw);
+    if (!expected || !editor?.isConnected || !isVisible(editor)) return false;
+
+    try {
+      editor.focus({ preventScroll: true });
+    } catch {
+      editor.focus();
+    }
+    const selection = window.getSelection();
+    if (!selection) return false;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try {
+      document.execCommand("delete", false);
+    } catch {
+      // 即使 delete 不受支持，下面第一次 insertText 也会替换当前选区。
+    }
+
+    const moveCaretToEnd = () => {
+      const activeSelection = window.getSelection();
+      if (!activeSelection) return;
+      const activeRange = document.createRange();
+      activeRange.selectNodeContents(editor);
+      activeRange.collapse(false);
+      activeSelection.removeAllRanges();
+      activeSelection.addRange(activeRange);
+    };
+
+    let offset = 0;
+    let chunkSize = 64;
+    let guard = 0;
+    const maxAttempts = raw.length * 3 + 512;
+
+    while (offset < raw.length && guard < maxAttempts) {
+      guard += 1;
+      let next = Math.min(raw.length, offset + chunkSize);
+      // 不拆开 UTF-16 代理对，避免把中文或符号写成半个字符。
+      if (
+        next < raw.length &&
+        /[\ud800-\udbff]/.test(raw[next - 1]) &&
+        /[\udc00-\udfff]/.test(raw[next])
+      ) {
+        next -= 1;
+      }
+      if (next <= offset) next = Math.min(raw.length, offset + 2);
+      const chunk = raw.slice(offset, next);
+      const before = compactCodeText(editor.textContent);
+      try {
+        document.execCommand("insertText", false, chunk);
+      } catch {
+        // 以编辑器实际文本有没有推进为准。
+      }
+      const after = compactCodeText(editor.textContent);
+      const wanted = compactCodeText(raw.slice(0, next));
+      if (after === wanted) {
+        offset = next;
+        continue;
+      }
+
+      // 某些限制会只接纳一个块的前半段。记录实际推进量后继续下一块。
+      if (after.startsWith(before) && after.length > before.length) {
+        const accepted = after.slice(before.length);
+        let acceptedChars = 0;
+        for (let index = 1; index <= chunk.length; index += 1) {
+          if (compactCodeText(chunk.slice(0, index)) === accepted) {
+            acceptedChars = index;
+            break;
+          }
+        }
+        if (acceptedChars > 0) {
+          offset += acceptedChars;
+          moveCaretToEnd();
+          continue;
+        }
+      }
+
+      if (chunkSize > 1) {
+        chunkSize = Math.max(1, Math.floor(chunkSize / 2));
+        moveCaretToEnd();
+        continue;
+      }
+      return false;
+    }
+
+    return compactCodeText(editor.textContent) === expected;
+  }
+
   function setContentEditableValue(editor, value) {
     editor.focus({ preventScroll: true });
     const selection = window.getSelection();
@@ -1971,8 +2168,8 @@
           current.includes(expected.slice(0, Math.min(24, expected.length)))
       );
 
-    // 先模拟一次标准粘贴事件。CodeMirror 等编辑器会监听 paste 并同步内部状态，
-    // 比直接修改 contenteditable 文本更可靠。
+    // 仅作非代码 contenteditable 的兼容回退；编程题的 .cm-content 已走
+    // setCodeEditorValueByInput，不会进入这里，也不会触发 paste 事件。
     let pasted = false;
     try {
       const transfer = new DataTransfer();
@@ -2015,10 +2212,54 @@
     return insertedCorrectly(current);
   }
 
+  function horizontallyBeside(leftNode, rightNode) {
+    const leftRect = leftNode.getBoundingClientRect();
+    const rightRect = rightNode.getBoundingClientRect();
+    if (!leftRect.width || !rightRect.width || !leftRect.height || !rightRect.height) {
+      return false;
+    }
+    const overlap =
+      Math.min(leftRect.bottom, rightRect.bottom) -
+      Math.max(leftRect.top, rightRect.top);
+    const minHeight = Math.min(leftRect.height, rightRect.height);
+    if (overlap < Math.min(24, minHeight * 0.2)) return false;
+    const leftCenter = leftRect.left + leftRect.width / 2;
+    const rightCenter = rightRect.left + rightRect.width / 2;
+    return leftCenter < rightRect.left || rightCenter < leftRect.left;
+  }
+
+  // 从答案编辑器向上寻找“右栏”。当父容器的另一个可见子栏同时包含
+  // 题目关键词且与当前栏左右并排时，当前子栏就是答题区，绝不从整个
+  // document 盲目收集 contenteditable。
+  function findAnswerPaneForEditor(editor) {
+    let node = editor?.parentElement;
+    for (let depth = 0; node && depth < 14; depth += 1, node = node.parentElement) {
+      if (
+        node === document.body ||
+        node === document.documentElement ||
+        node.tagName === "MAIN"
+      ) {
+        break;
+      }
+      const parent = node.parentElement;
+      if (!parent || parent === document.body) break;
+      for (const sibling of Array.from(parent.children)) {
+        if (sibling === node || !isVisible(sibling) || isOwnPanelNode(sibling)) continue;
+        if (
+          horizontallyBeside(sibling, node) &&
+          markerCount(sibling.innerText || "") >= 1
+        ) {
+          return node;
+        }
+      }
+    }
+    return null;
+  }
+
   function getTextFillTargets(question) {
     const root = question?.element;
     if (!root || !root.isConnected) {
-      return { fields: [], editors: [] };
+      return { fields: [], editors: [], codeEditors: [] };
     }
 
     const collect = (scope) => {
@@ -2032,32 +2273,53 @@
           !element.disabled &&
           !element.readOnly &&
           !optionInputInfo(element) &&
-          !element.closest(".CodeMirror,.cm-editor,.monaco-editor")
+          !element.closest(".CodeMirror,.cm-editor,.monaco-editor") &&
+          !isOwnPanelNode(element)
       );
-      const editors = Array.from(
+      const editable = Array.from(
         scope.querySelectorAll('[contenteditable="true"]')
       ).filter(
         (element) =>
           isVisible(element) &&
           !element.disabled &&
           !element.getAttribute("aria-readonly") &&
-          !element.closest("#pta-yanxi-study-helper-host")
+          !element.closest(".cm-tooltip,.cm-panels,.monaco-editor .suggest-widget") &&
+          !isOwnPanelNode(element)
       );
-      return { fields, editors };
+      const codeEditors = editable.filter(isCodeEditorSurface);
+      // 编程题答案区优先写代码编辑器；即使工具栏里另有文本框，
+      // 也不会把整段代码误塞进普通 input/textarea。
+      const editors = codeEditors.length ? codeEditors : editable;
+      return {
+        fields: codeEditors.length ? [] : fields,
+        editors,
+        codeEditors,
+      };
     };
 
     let targets = collect(root);
-    if (!targets.fields.length && !targets.editors.length && question.kind === "written") {
-      targets = collect(document);
-      if (targets.fields.length + targets.editors.length !== 1) {
-        return { fields: [], editors: [] };
+    if (
+      !targets.fields.length &&
+      !targets.editors.length &&
+      question.kind === "written"
+    ) {
+      const pageCodeEditors = getEditableCodeSurfaces(document);
+      if (pageCodeEditors.length) {
+        const answerPane = findAnswerPaneForEditor(pageCodeEditors[0]);
+        targets = collect(answerPane || document);
+        if (!targets.editors.length && answerPane) targets = collect(document);
+      } else {
+        targets = collect(document);
+        if (targets.fields.length + targets.editors.length !== 1) {
+          return { fields: [], editors: [], codeEditors: [] };
+        }
       }
     }
     return targets;
   }
 
   function fillWrittenQuestion(question, rawAnswer) {
-    const { fields, editors } = getTextFillTargets(question);
+    const { fields, editors, codeEditors } = getTextFillTargets(question);
     if (!fields.length && !editors.length) {
       return {
         ok: false,
@@ -2079,7 +2341,7 @@
         if (values.length !== fields.length) {
           return {
             ok: false,
-            message: `页面有 ${fields.length} 个输入框，但参考内容无法可靠拆成相同数量的答案`,
+            message: "页面有 " + fields.length + " 个输入框，但参考内容无法可靠拆成相同数量的答案",
           };
         }
       }
@@ -2090,7 +2352,7 @@
         message:
           fields.length === 1
             ? "已将参考内容写入输入框"
-            : `已将参考答案分别写入 ${fields.length} 个输入框`,
+            : "已将参考答案分别写入 " + fields.length + " 个输入框",
       };
     }
 
@@ -2098,7 +2360,7 @@
     if (blocks.length && blocks.length !== editors.length && editors.length > 1) {
       return {
         ok: false,
-        message: `页面有 ${editors.length} 个代码编辑器，但识别到 ${blocks.length} 段代码`,
+        message: "页面有 " + editors.length + " 个代码编辑器，但识别到 " + blocks.length + " 段代码",
       };
     }
     let codeValues;
@@ -2122,21 +2384,30 @@
     if (codeValues.length !== editors.length) {
       return {
         ok: false,
-        message: `代码编辑器数量（${editors.length}）与可写入的代码数量（${codeValues.length}）不一致`,
+        message: "代码编辑器数量（" + editors.length + "）与可写入的代码数量（" + codeValues.length + "）不一致",
       };
     }
+
+    const inputOnly = codeEditors.length > 0;
     const written = editors.every((editor, index) =>
-      setContentEditableValue(editor, codeValues[index])
+      inputOnly
+        ? setCodeEditorValueByInput(editor, codeValues[index])
+        : setContentEditableValue(editor, codeValues[index])
     );
     return written
       ? {
           ok: true,
           count: editors.length,
-          message: "已将参考代码写入编辑器",
+          method: inputOnly ? "segmented-input" : "paste",
+          message: inputOnly
+            ? "已用分段文本输入写入参考代码（未触发粘贴）"
+            : "已将参考代码写入编辑器",
         }
       : {
           ok: false,
-          message: "代码编辑器未接受写入，请手动粘贴参考代码",
+          message: inputOnly
+            ? "代码编辑器未接受分段输入，请检查页面是否禁止修改代码"
+            : "代码编辑器未接受写入，请手动粘贴参考代码",
         };
   }
 
