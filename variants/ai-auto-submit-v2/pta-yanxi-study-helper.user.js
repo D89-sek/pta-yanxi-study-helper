@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.3）
+// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.4）
 // @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2
-// @version      2.0.3
+// @version      2.0.4
 // @description  题库优先、未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) 等 API；支持自动填充、自动提交、后台确认后等待 1–2 秒并自动进入下一题。
 // @author       Local
 // @match        https://pintia.cn/*
@@ -372,6 +372,29 @@
   }
 
   const ptaNetworkMonitor = installPtaNetworkMonitor();
+  let allowConfirmedSubmitNavigation = false;
+
+  function installPtaNavigationConfirmBridge() {
+    const pageWindow =
+      typeof unsafeWindow !== "undefined" && unsafeWindow
+        ? unsafeWindow
+        : window;
+    if (pageWindow.__ptaHelperNavigationConfirmBridge) return;
+    const nativeConfirm = pageWindow.confirm;
+    if (typeof nativeConfirm !== "function") return;
+    pageWindow.__ptaHelperNavigationConfirmBridge = true;
+    pageWindow.confirm = function patchedConfirm(message) {
+      if (
+        allowConfirmedSubmitNavigation &&
+        /有未被?提交的更改.{0,16}确认离开/i.test(String(message || ""))
+      ) {
+        return true;
+      }
+      return nativeConfirm.apply(this, arguments);
+    };
+  }
+
+  installPtaNavigationConfirmBridge();
 
   function startHelperUi() {
   function isProblemPage() {
@@ -3732,10 +3755,20 @@
     return 1000 + Math.floor(Math.random() * 601);
   }
 
+  async function waitForSubmitButtons(timeout = 5000) {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      const buttons = findSubmitButtons();
+      if (buttons.length) return buttons;
+      await wait(100);
+    }
+    return [];
+  }
+
   async function submitAndConfirmCurrentPage(submitButtonOverride = null) {
     const buttons = submitButtonOverride
       ? [submitButtonOverride]
-      : findSubmitButtons();
+      : await waitForSubmitButtons();
     if (!buttons.length) {
       return {
         ok: false,
@@ -3899,46 +3932,51 @@
     const previousQuestionIds = new Set(
       extractProblems().map((question) => question.id)
     );
-    nextButton.click();
+    allowConfirmedSubmitNavigation = true;
+    try {
+      nextButton.click();
 
-    const deadline = performance.now() + 12000;
-    while (performance.now() < deadline) {
-      const currentQuestions = extractProblems();
-      const visibleQuestionChanged =
-        currentQuestions.length > 0 &&
-        currentQuestions.some(
-          (question) => !previousQuestionIds.has(question.id)
-        );
-      const changed =
-        currentProblemIdentity() !== previousIdentity ||
-        location.href !== previousHref ||
-        (document.title && document.title !== previousTitle) ||
-        visibleQuestionChanged;
-      if (changed) {
-        const ready = await waitForExtractedQuestions(
-          10000,
-          previousQuestionIds
-        );
-        if (!ready) {
+      const deadline = performance.now() + 12000;
+      while (performance.now() < deadline) {
+        const currentQuestions = extractProblems();
+        const visibleQuestionChanged =
+          currentQuestions.length > 0 &&
+          currentQuestions.some(
+            (question) => !previousQuestionIds.has(question.id)
+          );
+        const changed =
+          currentProblemIdentity() !== previousIdentity ||
+          location.href !== previousHref ||
+          (document.title && document.title !== previousTitle) ||
+          visibleQuestionChanged;
+        if (changed) {
+          const ready = await waitForExtractedQuestions(
+            10000,
+            previousQuestionIds
+          );
+          if (!ready) {
+            return {
+              ok: false,
+              reason: "content-timeout",
+              message: "已点击下一题，但新题在 10 秒内未完成识别",
+            };
+          }
           return {
-            ok: false,
-            reason: "content-timeout",
-            message: "已点击下一题，但新题在 10 秒内未完成识别",
+            ok: true,
+            identity: currentProblemIdentity(),
+            questionId: activeQuestionId,
           };
         }
-        return {
-          ok: true,
-          identity: currentProblemIdentity(),
-          questionId: activeQuestionId,
-        };
+        await wait(160);
       }
-      await wait(160);
+      return {
+        ok: false,
+        reason: "not-switched",
+        message: "已点击下一题，但未检测到题目标识或地址发生变化",
+      };
+    } finally {
+      allowConfirmedSubmitNavigation = false;
     }
-    return {
-      ok: false,
-      reason: "not-switched",
-      message: "已点击下一题，但未检测到题目标识或地址发生变化",
-    };
   }
 
   async function queryOne(token, question, text) {
