@@ -12,7 +12,7 @@
 | 脚本名称 | `PTA 学习辅助｜题库 + AI 自动作答（V2.0.0）` |
 | 版本号 | `2.0.0` |
 | 脚本文件 | `pta-yanxi-study-helper.user.js` |
-| SHA-256 | `a96f8b66bf17a83c526ee7996cf9a11958aa19e61aafd89d7673b5e90d10ee74` |
+| SHA-256 | `349db4c204e614f081fb54bca79cc0c0dc496fa116f1b8a092673f6b0c2eadd2` |
 
 ## 新增能力
 
