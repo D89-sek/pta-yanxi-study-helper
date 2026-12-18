@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.2）
+// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.3）
 // @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2
-// @version      2.0.2
+// @version      2.0.3
 // @description  题库优先、未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) 等 API；支持自动填充、自动提交、后台确认后等待 1–2 秒并自动进入下一题。
 // @author       Local
 // @match        https://pintia.cn/*
@@ -3628,7 +3628,10 @@
   }
 
   function findSubmitButtons() {
-    return findActionElements(SUBMIT_LABELS);
+    const explicit = findActionElements(SUBMIT_LABELS);
+    if (explicit.length) return explicit;
+    // 同一页多道选择题使用唯一的全局“保存”按钮批量提交。
+    return findActionElements(["保存", "save"]);
   }
 
   function findNextProblemButton() {
@@ -3649,7 +3652,7 @@
     ).filter((element) => isVisible(element) && !isOwnPanelNode(element));
     for (const root of modalRoots) {
       const button = Array.from(
-        root.querySelectorAll('button,[role="button"]')
+        root.querySelectorAll('button,[role="button"],[class~="pc-button"]')
       ).find((candidate) => {
         if (!isUsableActionElement(candidate)) return false;
         const text = normalizeActionText(candidate);
@@ -3729,13 +3732,15 @@
     return 1000 + Math.floor(Math.random() * 601);
   }
 
-  async function submitAndConfirmCurrentPage() {
-    const buttons = findSubmitButtons();
+  async function submitAndConfirmCurrentPage(submitButtonOverride = null) {
+    const buttons = submitButtonOverride
+      ? [submitButtonOverride]
+      : findSubmitButtons();
     if (!buttons.length) {
       return {
         ok: false,
         error:
-          "未找到可见且可用的“提交本题作答 / 提交”按钮，未执行自动提交",
+          "未找到可见且可用的“提交本题作答 / 保存”按钮，未执行自动提交",
       };
     }
     if (buttons.length > 1) {
@@ -4524,6 +4529,143 @@
     }
   }
 
+  function getGroupedChoiceSaveLayout() {
+    const choiceQuestions = extractedQuestions.filter(
+      (question) =>
+        question.kind === "choice" &&
+        question.element?.isConnected &&
+        isVisible(question.element)
+    );
+    if (choiceQuestions.length < 2) return null;
+    const submitButtons = findSubmitButtons();
+    if (
+      submitButtons.length !== 1 ||
+      !["保存", "save"].includes(normalizeActionText(submitButtons[0]))
+    ) {
+      return null;
+    }
+    return {
+      saveButton: submitButtons[0],
+      questions: choiceQuestions,
+    };
+  }
+
+  function choiceQuestionHasSelection(question) {
+    return getChoiceOptionEntries(question).some((entry) => entry.input.checked);
+  }
+
+  async function runGroupedChoiceSaveTask(token, layout) {
+    const unanswered = layout.questions.filter(
+      (question) => !choiceQuestionHasSelection(question)
+    );
+    if (!unanswered.length) {
+      return {
+        message: "本页选择题均已有选择，无需重复填充或保存。",
+        stopType: "info",
+      };
+    }
+
+    const queue = unanswered.slice(0, 300);
+    const completed = [];
+    displayedResults = [];
+    renderResults();
+
+    for (let index = 0; index < queue.length; index += 1) {
+      if (batchCancelRequested) {
+        return {
+          message: `已停止自动答题：已填充 ${completed.length} 道，但尚未点击全局保存，本次未提交。`,
+          stopType: "info",
+        };
+      }
+
+      const question = queue[index];
+      const rawText = getQuestionDraft(question);
+      const text = rawText.trim();
+      if (!text) {
+        setQuestionState(question.id, "题目为空", "error");
+        return {
+          message: `自动答题停止：“${question.title}”题干为空，未点击全局保存。`,
+          stopType: "error",
+        };
+      }
+      if (rawText.length > 20000) {
+        setQuestionState(question.id, "题干过长", "error");
+        return {
+          message: `自动答题停止：“${question.title}”超过 20000 字，未点击全局保存。`,
+          stopType: "error",
+        };
+      }
+
+      setQuestionState(question.id, "查询/AI中", "loading");
+      setStatus(
+        `同页选择题 ${index + 1}/${queue.length}：正在查询“${question.title}”（题库未命中会自动转 AI）…`,
+        "loading"
+      );
+      const result = await queryOneWithFallback(token, question, text);
+      result.id = question.id;
+      result.title = question.title;
+      displayedResults.push(result);
+      renderResults();
+
+      if (!result.ok) {
+        setQuestionState(question.id, "无可用答案", "error");
+        return {
+          message: `自动答题停止：“${question.title}”未获得可用答案（${result.message}），未点击全局保存。`,
+          stopType: "error",
+        };
+      }
+
+      result.fill = fillQuestionOnPage(question, result.answer);
+      renderResults();
+      if (!result.fill.ok) {
+        setQuestionState(question.id, "填充失败", "error");
+        return {
+          message: `自动答题停止：“${question.title}”答案填充失败（${result.fill.message}），未点击全局保存。`,
+          stopType: "error",
+        };
+      }
+
+      completed.push(result);
+      setQuestionState(question.id, "已填充", "ok");
+      if (index < queue.length - 1) await wait(180);
+    }
+
+    if (batchCancelRequested) {
+      return {
+        message: `已停止自动答题：已填充 ${completed.length} 道，但尚未点击全局保存，本次未提交。`,
+        stopType: "info",
+      };
+    }
+
+    setStatus(
+      `已填充 ${completed.length} 道选择题，正在点击全局“保存”并等待后台确认…`,
+      "loading"
+    );
+    const submit = await submitAndConfirmCurrentPage(layout.saveButton);
+    for (const result of completed) result.submit = submit;
+    renderResults();
+    if (!submit.ok) {
+      for (const result of completed) {
+        setQuestionState(result.id, "提交失败", "error");
+      }
+      return {
+        message: `自动答题停止：全局保存未完成（${submit.error}）。`,
+        stopType: "error",
+      };
+    }
+
+    for (const result of completed) {
+      setQuestionState(result.id, "已提交", "ok");
+    }
+    const remaining = unanswered.length - queue.length;
+    return {
+      message: `自动答题完成：本页共填充并保存 ${completed.length} 道题，后台已确认${
+        remaining > 0 ? `；仍有 ${remaining} 道未处理，请再次运行` : ""
+      }。`,
+      stopType: "ok",
+    };
+  }
+
   async function runAutoTask() {
     if (busyMode === "auto") {
       batchCancelRequested = true;
@@ -4586,6 +4728,16 @@
     const maxQuestions = 100;
 
     try {
+      const groupedChoiceLayout = getGroupedChoiceSaveLayout();
+      if (groupedChoiceLayout) {
+        const outcome = await runGroupedChoiceSaveTask(
+          token,
+          groupedChoiceLayout
+        );
+        setStatus(outcome.message, outcome.stopType);
+        return;
+      }
+
       for (let round = 0; round < maxQuestions; round += 1) {
         if (batchCancelRequested) {
           finalMessage = `已停止自动答题：本次已提交并确认 ${submittedCount} 道题。`;
