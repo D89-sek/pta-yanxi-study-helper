@@ -8,7 +8,7 @@
 > **V2 AI 自动作答独立变体已更新至 V2.0.1：**
 > 新增题库未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) / 自定义 AI 接口、自动提交、提交接口确认后随机等待 1–2 秒、自动下一题及连续自动答题。自动提交开关默认关闭，不影响 `main` 主线脚本。
 > 安装：https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2/variants/ai-auto-submit-v2/pta-yanxi-study-helper.user.js
-> 说明：`variants/ai-auto-submit-v2/README.md`；Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.0-ai-auto
+> 说明：`variants/ai-auto-submit-v2/README.md`；Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.1-ai-auto
 
 ## 一键安装或更新
 

@@ -7,7 +7,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 发布线 / 分支 | `ai-auto-submit-v2` |
-| Release 标签 | `v2.0.0-ai-auto`（已发布）；`v2.0.1-ai-auto`（本次修复） |
+| Release 标签 | `v2.0.1-ai-auto` |
 | 仓库目录 | `variants/ai-auto-submit-v2/` |
 | 脚本名称 | `PTA 学习辅助｜题库 + AI 自动作答（V2.0.1）` |
 | 版本号 | `2.0.1` |
@@ -32,7 +32,7 @@
 ## 安装
 
 - 直接安装（Raw）：https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2/variants/ai-auto-submit-v2/pta-yanxi-study-helper.user.js
-- Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.0-ai-auto
+- Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.1-ai-auto
 - 更新地址：脚本头部 `@updateURL` 已指向 `ai-auto-submit-v2` 分支对应文件。
 
 请勿在同一 PTA 页面同时启用主线版、旧 `paste-limit-fix-r1` 变体与本版本，否则可能出现多个面板。
