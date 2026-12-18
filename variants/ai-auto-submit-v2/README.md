@@ -1,4 +1,4 @@
-# PTA 学习辅助｜题库 + AI 自动作答 V2.0.1
+# PTA 学习辅助｜题库 + AI 自动作答 V2.0.2
 
 > 独立发布线：`ai-auto-submit-v2`。它基于 `paste-limit-fix-r1.1`，不覆盖 `main` 上默认“不自动提交”的主线脚本，也不复用主线更新地址。
 
@@ -7,12 +7,12 @@
 | 项目 | 值 |
 | --- | --- |
 | 发布线 / 分支 | `ai-auto-submit-v2` |
-| Release 标签 | `v2.0.1-ai-auto` |
+| Release 标签 | `v2.0.2-ai-auto` |
 | 仓库目录 | `variants/ai-auto-submit-v2/` |
-| 脚本名称 | `PTA 学习辅助｜题库 + AI 自动作答（V2.0.1）` |
-| 版本号 | `2.0.1` |
+| 脚本名称 | `PTA 学习辅助｜题库 + AI 自动作答（V2.0.2）` |
+| 版本号 | `2.0.2` |
 | 脚本文件 | `pta-yanxi-study-helper.user.js` |
-| SHA-256（LF） | `4ca69f021e6c9885f898f62af9d3808e4505b2c62d87391a0bc8ed282892e82f` |
+| SHA-256（LF） | `4194e98ee31ef75f951e67588b12b102eef11dc8e08d9a9bb281232765761122` |
 
 ## 新增能力
 
@@ -23,7 +23,7 @@
    - Codex / OpenAI：`https://api.openai.com/v1/responses`，默认模型 `gpt-5-codex`，可在面板中改成账号可用的 Codex/Responses 模型。
    - 自定义 Chat Completions 或 Responses 接口：可接兼容代理、本地网关或其他 OpenAI 风格服务。
 3. **接口测试。** 面板提供“测试接口”按钮，会在不修改 PTA 页面的情况下发送一条最小请求，验证地址、模型、Key 和协议。
-4. **自动提交。** 默认关闭。开启后，答案成功填充到平台编辑器/选项后，脚本查找唯一的“提交本题作答 / 提交”按钮并点击。
+4. **自动提交。** 默认关闭。开启后，答案成功填充到平台编辑器/选项后，脚本查找唯一的“提交本题作答 / 提交”按钮并点击；同时兼容原生按钮和 PTA 组件库渲染的 `.pc-button` 可点击层，并排除 `.disabled` 状态。
 5. **后台确认与 1–2 秒等待。** 脚本从 `document-start` 开始监听 PTA 提交 XHR/fetch；只有收到 `exam-submissions` 或提交接口的 2xx 响应，且响应不是错误/业务失败，才认为后台已录入。随后随机等待 1000–2000 毫秒，再允许跳题。若平台没有可识别的网络响应，则仅在页面出现“查看上次提交”或明确的已提交/评测状态时作为后备确认；确认弹窗、答案错误或提交失败提示都不算成功。
 6. **自动跳题与连续自动答题。** 同时开启“自动提交”和“提交后自动下一题”后，可点击“自动答题（当前到末尾）”：逐题执行题库 → AI 回退 → 填充 → 提交 → 后台确认 → 等待 1–2 秒 → “下一题”并等待新题完成识别，直到最后一题、用户停止或出现错误。单次循环设有 100 题上限。
 7. **安全停止条件。** 未找到唯一提交按钮、平台返回非 2xx、响应为业务失败、未确认后台响应、答案填充失败、下一题未实际切换时都会停止，不会在未确认时盲目跳题。
@@ -32,7 +32,7 @@
 ## 安装
 
 - 直接安装（Raw）：https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2/variants/ai-auto-submit-v2/pta-yanxi-study-helper.user.js
-- Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.1-ai-auto
+- Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.2-ai-auto
 - 更新地址：脚本头部 `@updateURL` 已指向 `ai-auto-submit-v2` 分支对应文件。
 
 请勿在同一 PTA 页面同时启用主线版、旧 `paste-limit-fix-r1` 变体与本版本，否则可能出现多个面板。
@@ -73,4 +73,5 @@
   - V2.0.1：确认弹窗保持可见并最终返回 HTTP 500 时不跳题，保持当前 URL 并显示错误。
   - V2.0.1：提交接口返回 HTTP 200 但 JSON 含业务错误（模拟“答案不能为空”）时停止，不跳题。
   - V2.0.1：“下一题”先改 URL、后延迟更新题干时，会等待新题渲染后再作答，不重复提交旧题。
+  - V2.0.2：提交、确认和“下一题”均为 `div.pc-button` 时，自动答题可连续完成两题。
   - 不填题库 Token 时直接调用 AI，也能连续完成两题。

@@ -5,10 +5,10 @@
 [![Release](https://img.shields.io/github/v/release/D89-sek/pta-yanxi-study-helper)](https://github.com/D89-sek/pta-yanxi-study-helper/releases)
 [![License](https://img.shields.io/github/license/D89-sek/pta-yanxi-study-helper)](LICENSE)
 
-> **V2 AI 自动作答独立变体已更新至 V2.0.1：**
+> **V2 AI 自动作答独立变体已更新至 V2.0.2：**
 > 新增题库未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) / 自定义 AI 接口、自动提交、提交接口确认后随机等待 1–2 秒、自动下一题及连续自动答题。自动提交开关默认关闭，不影响 `main` 主线脚本。
 > 安装：https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2/variants/ai-auto-submit-v2/pta-yanxi-study-helper.user.js
-> 说明：`variants/ai-auto-submit-v2/README.md`；Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.1-ai-auto
+> 说明：`variants/ai-auto-submit-v2/README.md`；Release：https://github.com/D89-sek/pta-yanxi-study-helper/releases/tag/v2.0.2-ai-auto
 
 ## 一键安装或更新
 
@@ -71,7 +71,7 @@
 ## 仓库内容
 
 - `pta-yanxi-study-helper.user.js`：可直接安装的完整脚本。
-- `variants/ai-auto-submit-v2/`：V2.0.1 独立变体（AI 回退、严格提交确认、自动提交、后台确认后等待 1–2 秒、自动下一题）。
+- `variants/ai-auto-submit-v2/`：V2.0.2 独立变体（AI 回退、严格提交确认、PTA `.pc-button` 提交/下一题、自动提交、后台确认后等待 1–2 秒）。
 - `patches/autofill-1.2.0-to-1.3.0.patch`：v1.2.0 到自动填充版本 v1.3.0 的增量补丁。
 - `patches/fix-1.3.1-to-1.4.0.patch`：v1.3.1 到结果分类与解释型答案匹配修复版的增量补丁。
 - `patches/feat-1.4.0-to-1.5.0.patch`：v1.4.0 到结束提示音与“从此题到末尾”选择功能的增量补丁。

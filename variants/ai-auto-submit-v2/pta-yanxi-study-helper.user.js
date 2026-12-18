@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.1）
+// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.2）
 // @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2
-// @version      2.0.1
+// @version      2.0.2
 // @description  题库优先、未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) 等 API；支持自动填充、自动提交、后台确认后等待 1–2 秒并自动进入下一题。
 // @author       Local
 // @match        https://pintia.cn/*
@@ -3594,6 +3594,7 @@
 
   function normalizeActionText(element) {
     return String(element?.innerText || element?.textContent || element?.value || "")
+      .replace(/[\u200b-\u200d\ufeff]/g, "")
       .replace(/\s+/g, " ")
       .trim()
       .toLowerCase();
@@ -3602,7 +3603,11 @@
   function isUsableActionElement(element) {
     if (!(element instanceof Element) || !element.isConnected) return false;
     if (isOwnPanelNode(element)) return false;
-    if (element.disabled || element.getAttribute("aria-disabled") === "true") {
+    if (
+      element.disabled ||
+      element.getAttribute("aria-disabled") === "true" ||
+      element.classList.contains("disabled")
+    ) {
       return false;
     }
     return isVisible(element);
@@ -3610,8 +3615,11 @@
 
   function findActionElements(labels) {
     const expected = new Set(labels.map((label) => label.toLowerCase()));
+    // PTA 的 pc-button 组件实际渲染为可点击 div，并非原生 button。
     return Array.from(
-      document.querySelectorAll('button,[role="button"],a[href],input[type="button"],input[type="submit"]')
+      document.querySelectorAll(
+        'button,[role="button"],a[href],input[type="button"],input[type="submit"],[class~="pc-button"]'
+      )
     ).filter((element) => {
       if (!isUsableActionElement(element)) return false;
       const text = normalizeActionText(element);
