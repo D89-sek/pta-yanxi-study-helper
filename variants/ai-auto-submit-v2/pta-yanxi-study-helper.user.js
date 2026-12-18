@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.0）
+// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.1）
 // @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2
-// @version      2.0.0
+// @version      2.0.1
 // @description  题库优先、未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) 等 API；支持自动填充、自动提交、后台确认后等待 1–2 秒并自动进入下一题。
 // @author       Local
 // @match        https://pintia.cn/*
@@ -21,7 +21,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_setClipboard
-// @run-at       document-idle
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 
@@ -133,6 +133,90 @@
     }
   }
 
+  function summarizePtaApiError(payload) {
+    const error = payload?.error;
+    const errorList = Array.isArray(payload?.errors)
+      ? payload.errors
+      : Array.isArray(error)
+        ? error
+        : [];
+    const candidates = [
+      typeof error === "string" ? error : error?.message,
+      typeof payload?.message === "string" ? payload.message : "",
+      typeof payload?.detail === "string" ? payload.detail : "",
+      ...errorList.map((item) =>
+        typeof item === "string" ? item : item?.message || item?.detail || ""
+      ),
+    ];
+    const detail = candidates.find(
+      (value) => typeof value === "string" && value.trim()
+    );
+    return detail ? detail.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+  }
+
+  function assessPtaSubmissionResponse(status, rawText, transportError = "") {
+    if (transportError) return { ok: false, error: transportError };
+    if (status < 200 || status >= 300) {
+      const raw = String(rawText || "").trim();
+      let detail = "";
+      try {
+        detail = summarizePtaApiError(JSON.parse(raw));
+      } catch {
+        detail = "";
+      }
+      return {
+        ok: false,
+        error: `平台提交接口返回 HTTP ${status || "网络错误"}${detail ? `：${detail}` : ""}`,
+      };
+    }
+
+    const raw = String(rawText || "").trim();
+    if (!raw) return { ok: true };
+
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      if (/^<!doctype\s+html|^<html\b/i.test(raw)) {
+        return {
+          ok: false,
+          error: "平台提交接口返回了 HTML 页面，可能登录已过期或请求被重定向",
+        };
+      }
+      return {
+        ok: false,
+        error: "平台提交接口返回的内容不是有效 JSON",
+      };
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: true };
+    }
+
+    const errorValue = parsed.error;
+    const errorList = parsed.errors;
+    const hasErrorValue =
+      (typeof errorValue === "string" && Boolean(errorValue.trim())) ||
+      (Array.isArray(errorValue) && errorValue.length > 0) ||
+      (Boolean(errorValue) &&
+        typeof errorValue === "object" &&
+        Object.keys(errorValue).length > 0) ||
+      (Array.isArray(errorList) && errorList.length > 0) ||
+      (typeof errorList === "string" && Boolean(errorList.trim()));
+    if (hasErrorValue || parsed.success === false || parsed.ok === false) {
+      return {
+        ok: false,
+        error: `平台提交接口返回业务失败：${summarizePtaApiError(parsed) || "未提供错误详情"}`,
+      };
+    }
+    return {
+      ok: true,
+      submissionId: String(
+        parsed.submissionId ?? parsed.id ?? parsed.data?.submissionId ?? parsed.data?.id ?? ""
+      ),
+    };
+  }
+
   function installPtaNetworkMonitor() {
     const pageWindow =
       typeof unsafeWindow !== "undefined" && unsafeWindow
@@ -149,12 +233,19 @@
       ok: false,
     });
 
-    const finishRecord = (record, status) => {
+    const finishRecord = (record, status, rawText = "", transportError = "") => {
       if (record.done) return;
       record.done = true;
       record.status = Number(status || 0);
       record.finishedAt = performance.now();
-      record.ok = record.status >= 200 && record.status < 300;
+      const assessment = assessPtaSubmissionResponse(
+        record.status,
+        rawText,
+        transportError
+      );
+      record.ok = assessment.ok;
+      record.error = assessment.error || "";
+      record.submissionId = assessment.submissionId || "";
     };
 
     try {
@@ -175,11 +266,24 @@
             const record = recordRequest(meta.method, meta.url);
             ptaNetworkEvents.push(record);
             if (ptaNetworkEvents.length > 80) ptaNetworkEvents.shift();
-            this.addEventListener(
-              "loadend",
-              () => finishRecord(record, this.status),
-              { once: true }
-            );
+            this.addEventListener("loadend", () => {
+              let rawText = "";
+              try {
+                if (!this.responseType || this.responseType === "text") {
+                  rawText = this.responseText;
+                } else if (this.responseType === "json" && this.response != null) {
+                  rawText = JSON.stringify(this.response);
+                }
+              } catch {
+                rawText = "";
+              }
+              finishRecord(
+                record,
+                this.status,
+                rawText,
+                this.status === 0 ? "平台提交请求失败或被取消" : ""
+              );
+            }, { once: true });
           }
           return nativeSend.apply(this, args);
         };
@@ -206,11 +310,20 @@
           if (ptaNetworkEvents.length > 80) ptaNetworkEvents.shift();
           return nativeFetch.apply(this, arguments).then(
             (response) => {
-              finishRecord(record, response.status);
+              let textPromise;
+              try {
+                textPromise = response.clone().text();
+              } catch {
+                textPromise = Promise.resolve("");
+              }
+              textPromise.then(
+                (rawText) => finishRecord(record, response.status, rawText),
+                () => finishRecord(record, response.status, "")
+              );
               return response;
             },
             (error) => {
-              finishRecord(record, 0);
+              finishRecord(record, 0, "", "平台提交请求失败或被取消");
               throw error;
             }
           );
@@ -230,11 +343,16 @@
         );
         if (!record) return null;
         return record.ok
-          ? { ok: true, status: record.status, url: record.url }
+          ? {
+              ok: true,
+              status: record.status,
+              url: record.url,
+              submissionId: record.submissionId || "",
+            }
           : {
               ok: false,
               status: record.status,
-              error: `平台提交接口返回 HTTP ${record.status || "网络错误"}`,
+              error: record.error || "平台提交接口未返回成功结果",
             };
       },
       async waitForSubmissionAck(sinceId, timeout = 30000) {
@@ -242,7 +360,7 @@
         while (performance.now() < deadline) {
           const result = this.getSubmissionResultSince(sinceId);
           if (result) return result;
-          await wait(100);
+          await new Promise((resolve) => setTimeout(resolve, 100));
         }
         return {
           ok: false,
@@ -255,6 +373,7 @@
 
   const ptaNetworkMonitor = installPtaNetworkMonitor();
 
+  function startHelperUi() {
   function isProblemPage() {
     return (
       /\/problem-sets\/[^/]+\/.+problems\//.test(location.pathname) ||
@@ -3567,15 +3686,25 @@
 
   function currentSnapshotConfirmsSubmission(previousSnapshot) {
     const current = getDomSubmissionSnapshot();
-    const dialogChanged =
-      current.dialogText &&
-      current.dialogText !== previousSnapshot.dialogText &&
-      /(?:提交|评测|判题|答案|编译|运行|正确|错误|通过|pending|judging|accepted|wrong)/i.test(
-        current.dialogText
-      );
     const lastLinkAppeared =
       !previousSnapshot.hasLastSubmissionLink && current.hasLastSubmissionLink;
-    return Boolean(dialogChanged || lastLinkAppeared);
+    if (lastLinkAppeared) return true;
+
+    // 打开“确认提交”弹窗、答案校验失败或提示错误都不是提交成功。
+    // 只有确认后出现明确的已提交/评测状态才可作为网络监听缺席时的后备证据。
+    if (!current.dialogText || current.dialogText === previousSnapshot.dialogText) {
+      return false;
+    }
+    if (
+      /(?:失败|错误|不能为空|请先|未登录|登录已过期|无权限|无效|超时|异常|重试|not\s+allowed|failed|invalid|unauthorized)/i.test(
+        current.dialogText
+      )
+    ) {
+      return false;
+    }
+    return /(?:答案已提交|提交成功|提交已接收|正在评测|评测中|判题中|等待评测|已受理|submission\s+(?:accepted|received|submitted)|judging|pending|accepted)/i.test(
+      current.dialogText
+    );
   }
 
   async function waitForDomSubmissionConfirmation(snapshot, timeout = 5000) {
@@ -3677,17 +3806,39 @@
     }
   }
 
-  async function waitForExtractedQuestions(timeout = 12000) {
+  async function waitForExtractedQuestions(timeout = 12000, excludedIds = null) {
+    const excluded = new Set(
+      excludedIds instanceof Set ? excludedIds : excludedIds || []
+    );
     const deadline = performance.now() + timeout;
     while (performance.now() < deadline) {
       const extracted = extractProblems();
-      if (extracted.length) {
+      const hasFreshQuestion =
+        extracted.length > 0 &&
+        (!excluded.size || extracted.some((question) => !excluded.has(question.id)));
+      if (hasFreshQuestion) {
         loadQuestionFromPage(true, true);
-        if (extractedQuestions.length) return true;
+        if (
+          extractedQuestions.length &&
+          (!excluded.size ||
+            extractedQuestions.some((question) => !excluded.has(question.id)))
+        ) {
+          return true;
+        }
       }
       await wait(200);
     }
     return false;
+  }
+
+  async function waitForNextProblemButton(timeout = 1200) {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      const button = findNextProblemButton();
+      if (button) return button;
+      await wait(100);
+    }
+    return null;
   }
 
   async function closePtaViewModals() {
@@ -3720,7 +3871,7 @@
 
   async function advanceToNextProblem() {
     await closePtaViewModals();
-    const nextButton = findNextProblemButton();
+    const nextButton = await waitForNextProblemButton();
     if (!nextButton) {
       return {
         ok: false,
@@ -3732,16 +3883,29 @@
     const previousIdentity = currentProblemIdentity();
     const previousHref = location.href;
     const previousTitle = document.title;
+    const previousQuestionIds = new Set(
+      extractProblems().map((question) => question.id)
+    );
     nextButton.click();
 
     const deadline = performance.now() + 12000;
     while (performance.now() < deadline) {
+      const currentQuestions = extractProblems();
+      const visibleQuestionChanged =
+        currentQuestions.length > 0 &&
+        currentQuestions.some(
+          (question) => !previousQuestionIds.has(question.id)
+        );
       const changed =
         currentProblemIdentity() !== previousIdentity ||
         location.href !== previousHref ||
-        (document.title && document.title !== previousTitle);
+        (document.title && document.title !== previousTitle) ||
+        visibleQuestionChanged;
       if (changed) {
-        const ready = await waitForExtractedQuestions(10000);
+        const ready = await waitForExtractedQuestions(
+          10000,
+          previousQuestionIds
+        );
         if (!ready) {
           return {
             ok: false,
@@ -3752,6 +3916,7 @@
         return {
           ok: true,
           identity: currentProblemIdentity(),
+          questionId: activeQuestionId,
         };
       }
       await wait(160);
@@ -4503,7 +4668,7 @@
         }
 
         setStatus(
-          `后台已确认第 ${submittedCount} 题，等待 ${result.submit.delayMs} 毫秒后切换下一题…`,
+          `后台已确认第 ${submittedCount} 题并完成 ${result.submit.delayMs} 毫秒等待，正在切换下一题…`,
           "loading"
         );
         const navigation = await advanceToNextProblem();
@@ -4844,11 +5009,13 @@
     if (
       !panel.hidden &&
       !busyMode &&
-      isProblemPage() &&
-      lastLoadedUrl &&
-      lastLoadedUrl !== location.href
+      isProblemPage()
     ) {
-      loadQuestionFromPage(true, false);
+      if (!lastLoadedUrl) {
+        if (extractProblems().length) loadQuestionFromPage(false, true);
+      } else if (lastLoadedUrl !== location.href) {
+        loadQuestionFromPage(true, false);
+      }
     }
   }, 1000);
 
@@ -4856,4 +5023,15 @@
   refreshActionState();
   const initiallyOpen = Boolean(GM_getValue(STORAGE.open, isProblemPage()));
   setOpen(initiallyOpen, false);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener(
+      "DOMContentLoaded",
+      () => window.setTimeout(startHelperUi, 0),
+      { once: true }
+    );
+  } else {
+    window.setTimeout(startHelperUi, 0);
+  }
 })();
