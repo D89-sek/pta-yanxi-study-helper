@@ -1,17 +1,23 @@
 // ==UserScript==
-// @name         PTA 学习辅助｜言溪题库参考面板（R1.1 裸代码提取修复）
-// @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/paste-limit-fix-r1
-// @version      1.0.1-r1.1
-// @description  R1.1 补丁：修复 AI 返回无 Markdown 围栏的纯文本代码时无法提取并写入编辑器的问题；保留 CodeMirror 文档事务绕过单次输入长度回滚。不会自动提交。
+// @name         PTA 学习辅助｜题库 + AI 自动作答（V2.0.0）
+// @namespace    https://github.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2
+// @version      2.0.0
+// @description  题库优先、未命中自动转 DeepSeek / 豆包 / Codex(OpenAI Responses) 等 API；支持自动填充、自动提交、后台确认后等待 1–2 秒并自动进入下一题。
 // @author       Local
 // @match        https://pintia.cn/*
 // @match        https://www.pintia.cn/*
 // @connect      tk.enncy.cn
-// @homepageURL  https://github.com/D89-sek/pta-yanxi-study-helper/tree/paste-limit-fix-r1
+// @connect      api.deepseek.com
+// @connect      ark.cn-beijing.volces.com
+// @connect      api.openai.com
+// @connect      pintia.cn
+// @connect      *
+// @homepageURL  https://github.com/D89-sek/pta-yanxi-study-helper/tree/ai-auto-submit-v2
 // @supportURL   https://github.com/D89-sek/pta-yanxi-study-helper/issues
-// @downloadURL  https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/paste-limit-fix-r1/variants/paste-limit-fix-r1/pta-yanxi-study-helper.user.js
-// @updateURL    https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/paste-limit-fix-r1/variants/paste-limit-fix-r1/pta-yanxi-study-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2/variants/ai-auto-submit-v2/pta-yanxi-study-helper.user.js
+// @updateURL    https://raw.githubusercontent.com/D89-sek/pta-yanxi-study-helper/ai-auto-submit-v2/variants/ai-auto-submit-v2/pta-yanxi-study-helper.user.js
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_setClipboard
@@ -28,12 +34,64 @@
     open: "pta_yanxi_study_helper_open_v1",
     autofill: "pta_yanxi_study_helper_autofill_v1",
     sound: "pta_yanxi_study_helper_sound_v1",
+    aiProvider: "pta_yanxi_study_helper_ai_provider_v2",
+    aiProfiles: "pta_yanxi_study_helper_ai_profiles_v2",
+    aiFallback: "pta_yanxi_study_helper_ai_fallback_v2",
+    autoSubmit: "pta_yanxi_study_helper_auto_submit_v2",
+    autoNext: "pta_yanxi_study_helper_auto_next_v2",
   };
 
   const API_URL = "https://tk.enncy.cn/query";
   const MIN_WIDTH = 360;
   const EDGE_GAP = 8;
   const HEADER_HEIGHT = 48;
+  const SUBMIT_LABELS = [
+    "提交本题作答",
+    "提交本题",
+    "提交答案",
+    "保存并提交",
+    "提交",
+    "submit for this problem",
+    "submit answer",
+    "submit",
+  ];
+  const AI_PROVIDERS = {
+    deepseek: {
+      label: "DeepSeek",
+      protocol: "chat",
+      endpoint: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-chat",
+      requireKey: true,
+    },
+    doubao: {
+      label: "豆包（火山方舟）",
+      protocol: "chat",
+      endpoint: "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+      model: "",
+      requireKey: true,
+    },
+    codex: {
+      label: "Codex / OpenAI Responses",
+      protocol: "responses",
+      endpoint: "https://api.openai.com/v1/responses",
+      model: "gpt-5-codex",
+      requireKey: true,
+    },
+    "custom-chat": {
+      label: "自定义 OpenAI 兼容接口（Chat）",
+      protocol: "chat",
+      endpoint: "",
+      model: "",
+      requireKey: false,
+    },
+    "custom-responses": {
+      label: "自定义 Responses 接口",
+      protocol: "responses",
+      endpoint: "",
+      model: "",
+      requireKey: false,
+    },
+  };
 
   let lastAnswer = "";
   let lastLoadedUrl = "";
@@ -49,6 +107,153 @@
   const questionDrafts = new Map();
   const selectedQuestionIds = new Set();
   const questionStates = new Map();
+
+  const ptaNetworkEvents = [];
+  let ptaNetworkSequence = 0;
+
+  function resolveRequestUrl(rawUrl) {
+    try {
+      return new URL(String(rawUrl || ""), location.href).href;
+    } catch {
+      return String(rawUrl || "");
+    }
+  }
+
+  function isPtaSubmissionRequest(method, url) {
+    const verb = String(method || "GET").toUpperCase();
+    if (!["POST", "PUT", "PATCH"].includes(verb)) return false;
+    try {
+      const pathname = new URL(resolveRequestUrl(url)).pathname;
+      return (
+        /^\/api\/(?:exams\/[^/]+\/)?exam-submissions\/?$/.test(pathname) ||
+        /^\/api\/problem-sets\/[^/]+\/submissions\/?$/.test(pathname)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function installPtaNetworkMonitor() {
+    const pageWindow =
+      typeof unsafeWindow !== "undefined" && unsafeWindow
+        ? unsafeWindow
+        : window;
+    const recordRequest = (method, url) => ({
+      id: ++ptaNetworkSequence,
+      method: String(method || "GET").toUpperCase(),
+      url: resolveRequestUrl(url),
+      status: 0,
+      startedAt: performance.now(),
+      finishedAt: 0,
+      done: false,
+      ok: false,
+    });
+
+    const finishRecord = (record, status) => {
+      if (record.done) return;
+      record.done = true;
+      record.status = Number(status || 0);
+      record.finishedAt = performance.now();
+      record.ok = record.status >= 200 && record.status < 300;
+    };
+
+    try {
+      const NativeXHR = pageWindow.XMLHttpRequest;
+      if (NativeXHR?.prototype?.open && NativeXHR.prototype.send) {
+        const nativeOpen = NativeXHR.prototype.open;
+        const nativeSend = NativeXHR.prototype.send;
+        NativeXHR.prototype.open = function patchedOpen(method, url, ...rest) {
+          this.__ptaHelperRequestMeta = {
+            method: String(method || "GET").toUpperCase(),
+            url: resolveRequestUrl(url),
+          };
+          return nativeOpen.call(this, method, url, ...rest);
+        };
+        NativeXHR.prototype.send = function patchedSend(...args) {
+          const meta = this.__ptaHelperRequestMeta;
+          if (meta && isPtaSubmissionRequest(meta.method, meta.url)) {
+            const record = recordRequest(meta.method, meta.url);
+            ptaNetworkEvents.push(record);
+            if (ptaNetworkEvents.length > 80) ptaNetworkEvents.shift();
+            this.addEventListener(
+              "loadend",
+              () => finishRecord(record, this.status),
+              { once: true }
+            );
+          }
+          return nativeSend.apply(this, args);
+        };
+      }
+    } catch {
+      // 网络监听失败时仍可使用 DOM 结果作为后备确认。
+    }
+
+    try {
+      const nativeFetch = pageWindow.fetch;
+      const PageRequest = pageWindow.Request || Request;
+      if (typeof nativeFetch === "function") {
+        pageWindow.fetch = function patchedFetch(input, init) {
+          const method =
+            init?.method ||
+            (input instanceof PageRequest ? input.method : "GET");
+          const url =
+            input instanceof PageRequest ? input.url : String(input || "");
+          if (!isPtaSubmissionRequest(method, url)) {
+            return nativeFetch.apply(this, arguments);
+          }
+          const record = recordRequest(method, url);
+          ptaNetworkEvents.push(record);
+          if (ptaNetworkEvents.length > 80) ptaNetworkEvents.shift();
+          return nativeFetch.apply(this, arguments).then(
+            (response) => {
+              finishRecord(record, response.status);
+              return response;
+            },
+            (error) => {
+              finishRecord(record, 0);
+              throw error;
+            }
+          );
+        };
+      }
+    } catch {
+      // 页面若冻结了 fetch 引用，XHR 监听或 DOM 后备仍会生效。
+    }
+
+    return {
+      snapshot() {
+        return ptaNetworkSequence;
+      },
+      getSubmissionResultSince(sinceId) {
+        const record = ptaNetworkEvents.find(
+          (event) => event.id > sinceId && event.done
+        );
+        if (!record) return null;
+        return record.ok
+          ? { ok: true, status: record.status, url: record.url }
+          : {
+              ok: false,
+              status: record.status,
+              error: `平台提交接口返回 HTTP ${record.status || "网络错误"}`,
+            };
+      },
+      async waitForSubmissionAck(sinceId, timeout = 30000) {
+        const deadline = performance.now() + timeout;
+        while (performance.now() < deadline) {
+          const result = this.getSubmissionResultSince(sinceId);
+          if (result) return result;
+          await wait(100);
+        }
+        return {
+          ok: false,
+          status: 0,
+          error: "未检测到 PTA 提交接口的成功响应",
+        };
+      },
+    };
+  }
+
+  const ptaNetworkMonitor = installPtaNetworkMonitor();
 
   function isProblemPage() {
     return (
@@ -637,7 +842,7 @@
     <style>
       :host { all: initial; }
       * { box-sizing: border-box; }
-      button, input, textarea { font: inherit; }
+      button, input, textarea, select { font: inherit; }
       [hidden] { display: none !important; }
 
       .launcher {
@@ -659,7 +864,9 @@
       .launcher:focus-visible,
       button:focus-visible,
       input:focus-visible,
-      textarea:focus-visible {
+      textarea:focus-visible,
+      select:focus-visible,
+      summary:focus-visible {
         outline: 2px solid #2563eb;
         outline-offset: 2px;
       }
@@ -831,7 +1038,7 @@
         font-size: 10.5px;
       }
 
-      input[type="password"], input[type="text"], textarea {
+      input[type="password"], input[type="text"], select, textarea {
         width: 100%;
         color: #0f172a;
         background: #fff;
@@ -839,11 +1046,12 @@
         border-radius: 8px;
         box-shadow: inset 0 1px 2px rgba(15, 23, 42, .03);
       }
-      input[type="password"], input[type="text"] {
+      input[type="password"], input[type="text"], select {
         height: 36px;
         padding: 0 10px;
         font-size: 13px;
       }
+      select { padding-right: 26px; }
       textarea {
         display: block;
         flex: 1 1 190px;
@@ -878,10 +1086,110 @@
         border-color: #0f766e;
       }
       .action-button.accent:hover:not(:disabled) { background: #115e59; }
+      .action-button.auto {
+        color: #fff;
+        background: #7c3aed;
+        border-color: #7c3aed;
+      }
+      .action-button.auto:hover:not(:disabled) { background: #6d28d9; }
       button:disabled { cursor: not-allowed; opacity: .5; }
       .actions { display: flex; flex-wrap: wrap; gap: 7px; }
       .actions .primary { flex: 1; min-width: 130px; }
       .actions .accent { flex: 1; min-width: 148px; }
+      .actions .auto { flex: 1 1 100%; }
+
+      .settings-card {
+        flex: 0 0 auto;
+        color: #334155;
+        background: #fff;
+        border: 1px solid #d7e0ec;
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      .settings-card > summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 10px;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 700;
+        list-style: none;
+        user-select: none;
+      }
+      .settings-card > summary::-webkit-details-marker { display: none; }
+      .settings-card > summary::after {
+        content: "+";
+        color: #64748b;
+        font-size: 15px;
+        font-weight: 500;
+      }
+      .settings-card[open] > summary::after { content: "−"; }
+      .settings-card[open] > summary {
+        border-bottom: 1px solid #e2e8f0;
+        background: #f8fafc;
+      }
+      .settings-card .summary-note {
+        margin-left: auto;
+        color: #64748b;
+        font-size: 10.5px;
+        font-weight: 400;
+      }
+      .settings-body {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px;
+      }
+      .settings-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 7px;
+      }
+      .field-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+      }
+      .field-stack > span {
+        color: #64748b;
+        font-size: 10.5px;
+      }
+      .field-stack.full { grid-column: 1 / -1; }
+      .automation-row {
+        flex: 0 0 auto;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 7px;
+        padding: 9px;
+        color: #334155;
+        background: #fff7ed;
+        border: 1px solid #fed7aa;
+        border-radius: 8px;
+        font-size: 11.5px;
+      }
+      .automation-row label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        cursor: pointer;
+      }
+      .automation-row input {
+        flex: 0 0 auto;
+        width: 15px;
+        height: 15px;
+        margin: 0;
+        accent-color: #c2410c;
+      }
+      .automation-note {
+        grid-column: 1 / -1;
+        color: #9a3412;
+        font-size: 10.5px;
+        line-height: 1.45;
+      }
       .autofill-row {
         display: flex;
         align-items: center;
@@ -1028,7 +1336,7 @@
       <header class="panel-header" id="drag-handle" title="按住拖动；双击回到右下角">
         <div class="panel-title">
           <strong>PTA 学习参考</strong>
-          <small>自动读取、查询与填充；不会自动提交</small>
+          <small>题库优先 · AI 回退 · 可选自动提交与下一题</small>
         </div>
         <div class="header-actions">
           <button class="icon-button" id="collapse" type="button" aria-label="折叠面板" aria-expanded="true">−</button>
@@ -1047,7 +1355,54 @@
           <button class="small-button" id="toggle-token" type="button">显示</button>
           <button class="small-button" id="forget-token" type="button">清除</button>
         </div>
-        <p class="hint">题库存到答案时返回题库匹配结果；查不到时是否由 AI 解答，取决于你已在题库个人中心开启 AI 搜题及所选模型。</p>
+        <p class="hint">题库存到答案时返回题库匹配结果；查不到时可直接调用下方配置的 AI 接口，不依赖题库个人中心的 AI 开关。</p>
+
+        <details class="settings-card" id="ai-settings" open>
+          <summary>
+            <span>AI 回退接口</span>
+            <span class="summary-note">仅本机保存 Key</span>
+          </summary>
+          <div class="settings-body">
+            <label class="field-stack full">
+              <span>服务商 / 协议</span>
+              <select id="ai-provider">
+                <option value="deepseek">DeepSeek（Chat Completions）</option>
+                <option value="doubao">豆包（火山方舟 Chat Completions）</option>
+                <option value="codex">Codex / OpenAI（Responses API）</option>
+                <option value="custom-chat">自定义 OpenAI 兼容接口（Chat）</option>
+                <option value="custom-responses">自定义 Responses 接口</option>
+              </select>
+            </label>
+            <label class="field-stack full">
+              <span>API 地址（完整接口 URL）</span>
+              <input id="ai-endpoint" type="text" autocomplete="off" spellcheck="false"
+                     placeholder="https://.../v1/chat/completions">
+            </label>
+            <div class="settings-grid">
+              <label class="field-stack">
+                <span>模型</span>
+                <input id="ai-model" type="text" autocomplete="off" spellcheck="false"
+                       placeholder="模型名或豆包推理接入点 ID">
+              </label>
+              <label class="field-stack">
+                <span>API Key</span>
+                <div class="row">
+                  <input class="grow" id="ai-key" type="password" autocomplete="off" spellcheck="false"
+                         placeholder="sk-...">
+                  <button class="small-button" id="toggle-ai-key" type="button">显示</button>
+                </div>
+              </label>
+            </div>
+            <div class="row">
+              <label class="autofill-check grow">
+                <input id="ai-fallback" type="checkbox" checked>
+                <span>题库未返回可用答案时自动转 AI</span>
+              </label>
+              <button class="small-button" id="test-ai" type="button">测试接口</button>
+            </div>
+            <p class="hint">DeepSeek、豆包使用 Chat Completions；Codex 使用 OpenAI Responses API。自定义接口可填本地代理；模型名和完整 URL 均可在面板中修改。</p>
+          </div>
+        </details>
 
         <div class="question-section" id="question-section" hidden>
           <div class="row">
@@ -1080,6 +1435,7 @@
           <button class="action-button accent" id="ask-all" type="button" hidden>批量查询已选</button>
           <button class="action-button" id="copy" type="button" disabled>复制参考内容</button>
           <button class="action-button" id="clear" type="button">清空</button>
+          <button class="action-button auto" id="auto-run" type="button" disabled>自动答题（当前到末尾）</button>
         </div>
 
         <div class="autofill-row">
@@ -1090,6 +1446,18 @@
           <button class="small-button" id="fill-page" type="button" disabled>填充当前题</button>
         </div>
 
+        <div class="automation-row">
+          <label>
+            <input id="auto-submit" type="checkbox">
+            <span>自动提交</span>
+          </label>
+          <label>
+            <input id="auto-next" type="checkbox">
+            <span>提交后自动下一题</span>
+          </label>
+          <div class="automation-note">两项均默认关闭。开启后，脚本先填充，再点击提交；只有检测到 PTA 提交接口成功响应，并随机等待 1–2 秒后才切换下一题。后台未确认时会停在本页。</div>
+        </div>
+
         <div class="autofill-row sound-row">
           <label class="autofill-check">
             <input id="completion-sound" type="checkbox" checked>
@@ -1098,7 +1466,7 @@
           <button class="small-button" id="test-sound" type="button">试听</button>
         </div>
 
-        <div class="status" id="status" role="status" aria-live="polite">准备就绪。请先确认题目和 Token。</div>
+        <div class="status" id="status" role="status" aria-live="polite">准备就绪。请先确认题目、题库 Token 或 AI 接口配置。</div>
 
         <div class="answer-card" id="answer-card" hidden>
           <div class="answer-head">
@@ -1108,7 +1476,7 @@
           <div class="answer-summary" id="answer-summary" hidden></div>
           <div class="answer-list" id="answer-list"></div>
         </div>
-        <div class="footer-note">参考内容可能不完整或有误。脚本只在你查询或点击“填充当前题”时修改页面作答内容：编程题使用不触发粘贴的分段输入，其他题使用普通填充；不会点击提交，请自行核对后再提交。</div>
+        <div class="footer-note">参考/AI 内容可能不完整或有误。默认只查询、填充，不会提交；只有勾选“自动提交”或点击自动答题后才会操作平台提交与切换题目。若要无人值守自动答题，请同时开启“自动提交”和“提交后自动下一题”。</div>
       </div>
     </section>
   `;
@@ -1122,6 +1490,13 @@
   const tokenInput = $("#token");
   const toggleTokenButton = $("#toggle-token");
   const forgetTokenButton = $("#forget-token");
+  const aiProviderSelect = $("#ai-provider");
+  const aiEndpointInput = $("#ai-endpoint");
+  const aiModelInput = $("#ai-model");
+  const aiKeyInput = $("#ai-key");
+  const toggleAiKeyButton = $("#toggle-ai-key");
+  const aiFallbackCheckbox = $("#ai-fallback");
+  const testAiButton = $("#test-ai");
   const questionInput = $("#question");
   const charCount = $("#char-count");
   const currentLabel = $("#current-label");
@@ -1138,6 +1513,9 @@
   const clearButton = $("#clear");
   const autoFillCheckbox = $("#autofill");
   const fillButton = $("#fill-page");
+  const autoSubmitCheckbox = $("#auto-submit");
+  const autoNextCheckbox = $("#auto-next");
+  const autoRunButton = $("#auto-run");
   const completionSoundCheckbox = $("#completion-sound");
   const testSoundButton = $("#test-sound");
   const collapseButton = $("#collapse");
@@ -1151,7 +1529,50 @@
 
   tokenInput.value = String(GM_getValue(STORAGE.token, "") || "");
   autoFillCheckbox.checked = Boolean(GM_getValue(STORAGE.autofill, true));
+  autoSubmitCheckbox.checked = Boolean(GM_getValue(STORAGE.autoSubmit, false));
+  autoNextCheckbox.checked = Boolean(GM_getValue(STORAGE.autoNext, false));
+  aiFallbackCheckbox.checked = Boolean(GM_getValue(STORAGE.aiFallback, true));
   completionSoundCheckbox.checked = Boolean(GM_getValue(STORAGE.sound, true));
+
+  let aiProfiles = {};
+  try {
+    aiProfiles = JSON.parse(GM_getValue(STORAGE.aiProfiles, "{}")) || {};
+  } catch {
+    aiProfiles = {};
+  }
+  const storedProvider = String(GM_getValue(STORAGE.aiProvider, "deepseek"));
+  aiProviderSelect.value = AI_PROVIDERS[storedProvider]
+    ? storedProvider
+    : "deepseek";
+  let activeAiProfileKey = aiProviderSelect.value;
+
+  function currentAiProviderKey() {
+    return AI_PROVIDERS[aiProviderSelect.value]
+      ? aiProviderSelect.value
+      : "deepseek";
+  }
+
+  function applyAiProfile(providerKey) {
+    const preset = AI_PROVIDERS[providerKey] || AI_PROVIDERS.deepseek;
+    const saved = aiProfiles[providerKey] || {};
+    aiEndpointInput.value = String(saved.endpoint ?? preset.endpoint ?? "");
+    aiModelInput.value = String(saved.model ?? preset.model ?? "");
+    aiKeyInput.value = String(saved.key ?? "");
+    aiKeyInput.type = "password";
+    toggleAiKeyButton.textContent = "显示";
+  }
+
+  function persistAiProfile(providerKey = currentAiProviderKey()) {
+    aiProfiles[providerKey] = {
+      endpoint: aiEndpointInput.value.trim(),
+      model: aiModelInput.value.trim(),
+      key: aiKeyInput.value.trim(),
+    };
+    GM_setValue(STORAGE.aiProfiles, JSON.stringify(aiProfiles));
+    GM_setValue(STORAGE.aiProvider, providerKey);
+  }
+
+  applyAiProfile(currentAiProviderKey());
 
   let currentPosition = null;
   let dragState = null;
@@ -1335,7 +1756,24 @@
     }
 
     askButton.disabled = isBusy;
-    askButton.textContent = busyMode === "single" ? "正在查询…" : "查询当前题";
+    askButton.textContent =
+      busyMode === "single"
+        ? autoSubmitCheckbox.checked
+          ? "正在查询并提交…"
+          : "正在查询…"
+        : autoSubmitCheckbox.checked
+          ? "查询并自动提交当前题"
+          : "查询当前题";
+    if (busyMode === "auto") {
+      autoRunButton.disabled = batchCancelRequested;
+      autoRunButton.textContent = batchCancelRequested
+        ? "正在停止…"
+        : "停止自动答题";
+    } else {
+      autoRunButton.disabled =
+        isBusy || !autoSubmitCheckbox.checked || !autoNextCheckbox.checked;
+      autoRunButton.textContent = "自动答题（当前到末尾）";
+    }
     reloadButton.disabled = isBusy;
     clearButton.disabled = isBusy;
     questionInput.disabled = isBusy;
@@ -1343,8 +1781,16 @@
       isBusy || selectedCount === extractedQuestions.length;
     selectNoneButton.disabled = isBusy || selectedCount === 0;
     selectTailButton.disabled = isBusy || !activeQuestionId;
-    copyButton.disabled = !lastAnswer || busyMode === "single";
+    copyButton.disabled = !lastAnswer || isBusy;
     autoFillCheckbox.disabled = isBusy;
+    autoSubmitCheckbox.disabled = isBusy;
+    autoNextCheckbox.disabled = isBusy;
+    aiProviderSelect.disabled = isBusy;
+    aiEndpointInput.disabled = isBusy;
+    aiModelInput.disabled = isBusy;
+    aiKeyInput.disabled = isBusy;
+    aiFallbackCheckbox.disabled = isBusy;
+    testAiButton.disabled = isBusy;
     completionSoundCheckbox.disabled = isBusy;
     testSoundButton.disabled = isBusy;
     const canFillActive = Boolean(
@@ -2724,6 +3170,599 @@
       : fillWrittenQuestion(question, rawAnswer);
   }
 
+  function getAiConfigFromForm() {
+    const providerKey = currentAiProviderKey();
+    const preset = AI_PROVIDERS[providerKey] || AI_PROVIDERS.deepseek;
+    return {
+      providerKey,
+      label: preset.label,
+      protocol: preset.protocol,
+      requireKey: Boolean(preset.requireKey),
+      endpoint: aiEndpointInput.value.trim(),
+      model: aiModelInput.value.trim(),
+      key: aiKeyInput.value.trim(),
+    };
+  }
+
+  function getAiConfigError(config) {
+    if (!/^https?:\/\/[^/\s]+/i.test(config.endpoint)) {
+      return "请填写完整的 http(s) API 地址";
+    }
+    if (!config.model) return "请填写模型名或推理接入点 ID";
+    if (config.requireKey && !config.key) return "请填写 API Key";
+    return "";
+  }
+
+  function detectCompilerHint() {
+    const selectors = [
+      ".compiler-select__single-value",
+      ".compiler-select__control",
+      ".CodingProblemAnswerForm_F6ICi [class*='singleValue']",
+    ];
+    for (const selector of selectors) {
+      for (const node of document.querySelectorAll(selector)) {
+        if (!isVisible(node) || isOwnPanelNode(node)) continue;
+        const text = (node.innerText || node.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (text && text.length <= 120) return text;
+      }
+    }
+    for (const select of document.querySelectorAll("select")) {
+      if (!isVisible(select) || isOwnPanelNode(select)) continue;
+      const option = select.options[select.selectedIndex];
+      const text = (option?.textContent || select.value || "").trim();
+      if (text && text.length <= 120) return text;
+    }
+    return "";
+  }
+
+  function buildAiSystemPrompt(question) {
+    const type = question?.type || "unknown";
+    const compilerHint = detectCompilerHint();
+    const rules = {
+      single:
+        "单项选择题：只输出一行“答案：X”，其中 X 是一个选项字母，不要输出解析。",
+      multiple:
+        "多项选择题：只输出一行“答案：XYZ”，按字母升序写出全部正确选项，不要输出解析。",
+      judgement:
+        "判断题：只输出一行“答案：正确”或“答案：错误”，不要输出解析。",
+      programming:
+        "编程题：只输出一个 Markdown 代码块，内容是完整、可直接编译提交的程序；不要输出额外代码块或长篇解析。",
+      function:
+        "函数题/代码补全：只输出一个 Markdown 代码块，严格按题目模板补全函数或程序，保留所需头文件或声明；不要改动接口。",
+      unknown:
+        "综合/编程题：只给出可直接填入页面作答区的最终内容。若需要提交代码，只输出一个完整代码块；若是文字/填空答案，只输出最终答案本身。",
+    };
+    return [
+      "你是严谨的 PTA 答题助手。请独立分析题目并给出可直接提交的最终答案，不要讨论规则或省略必要代码。",
+      rules[type] || rules.unknown,
+      compilerHint
+        ? `页面当前编译器/语言提示：${compilerHint}。代码必须与它兼容。`
+        : "如果题面指定语言，严格使用该语言；未指定时优先使用 C++17，并确保代码完整。",
+      "选择题必须使用“答案：...”格式；编程题必须使用一个 fenced code block（``` 包裹）。",
+    ].join("\n");
+  }
+
+  function buildAiUserPrompt(question, text) {
+    const typeText = typeLabel(question?.type || "unknown");
+    const compilerHint = detectCompilerHint();
+    return [
+      `题型：${typeText}`,
+      ...(compilerHint ? [`页面编译器/语言：${compilerHint}`] : []),
+      "题目如下：",
+      text,
+      "",
+      "请直接输出最终答案。",
+    ].join("\n");
+  }
+
+  function flattenAiContent(content) {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => {
+          if (typeof part === "string") return part;
+          if (!part || typeof part !== "object") return "";
+          return (
+            part.text ??
+            part.output_text ??
+            part.content ??
+            part.value ??
+            ""
+          );
+        })
+        .filter((part) => typeof part === "string" && part.trim())
+        .join("\n");
+    }
+    if (content && typeof content === "object") {
+      return String(
+        content.text ?? content.output_text ?? content.content ?? content.value ?? ""
+      );
+    }
+    return "";
+  }
+
+  function extractAiResponseText(data) {
+    if (!data || typeof data !== "object") return "";
+    const direct = flattenAiContent(
+      data.output_text ?? data.answer ?? data.data?.answer
+    );
+    if (direct.trim()) return direct.trim();
+
+    const choice = Array.isArray(data.choices) ? data.choices[0] : null;
+    if (choice) {
+      const content = flattenAiContent(
+        choice.message?.content ?? choice.message?.output_text ?? choice.text
+      );
+      if (content.trim()) return content.trim();
+    }
+
+    const outputGroups = [data.output, data.response?.output].filter(Array.isArray);
+    for (const group of outputGroups) {
+      const parts = [];
+      for (const item of group) {
+        if (!item || typeof item !== "object") continue;
+        const content = flattenAiContent(item.content ?? item.message?.content);
+        if (content.trim()) parts.push(content.trim());
+      }
+      if (parts.length) return parts.join("\n").trim();
+    }
+
+    return flattenAiContent(data.response?.output_text ?? data.result).trim();
+  }
+
+  function getAiErrorDetail(response, serviceLabel) {
+    const raw = String(response?.responseText || "").trim();
+    try {
+      const parsed = JSON.parse(raw);
+      const detail =
+        parsed?.error?.message ||
+        (typeof parsed?.error === "string" ? parsed.error : "") ||
+        parsed?.message ||
+        parsed?.detail ||
+        "";
+      if (detail) return String(detail).replace(/\s+/g, " ").slice(0, 360);
+    } catch {
+      // 非 JSON 响应直接截取文本。
+    }
+    return raw
+      ? raw.replace(/\s+/g, " ").slice(0, 260)
+      : `${serviceLabel} 未返回错误详情`;
+  }
+
+  async function performAiRequest(config, systemPrompt, userPrompt) {
+    const messages = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userPrompt },
+    ];
+    const body =
+      config.protocol === "responses"
+        ? {
+            model: config.model,
+            instructions: systemPrompt,
+            input: userPrompt,
+          }
+        : {
+            model: config.model,
+            messages,
+            stream: false,
+          };
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (config.key) headers.Authorization = `Bearer ${config.key}`;
+
+    const startedAt = performance.now();
+    const response = await request({
+      method: "POST",
+      url: config.endpoint,
+      headers,
+      data: JSON.stringify(body),
+      timeout: 180000,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      const detail = getAiErrorDetail(response, config.label);
+      throw new Error(
+        `${config.label} 返回 HTTP ${response.status}${detail ? `：${detail}` : ""}`
+      );
+    }
+
+    let data;
+    try {
+      data = JSON.parse(response.responseText);
+    } catch {
+      throw new Error(`${config.label} 返回内容不是有效 JSON`);
+    }
+    const answer = extractAiResponseText(data);
+    if (!answer) {
+      throw new Error(`${config.label} 返回成功，但没有可提取的答案文本`);
+    }
+    return {
+      answer,
+      elapsed: ((performance.now() - startedAt) / 1000).toFixed(1),
+    };
+  }
+
+  async function queryWithAi(question, text) {
+    const config = getAiConfigFromForm();
+    const configError = getAiConfigError(config);
+    if (configError) {
+      return {
+        ok: false,
+        status: "error",
+        answer: "",
+        message: `AI 接口未配置完整：${configError}`,
+        tag: "AI 未配置",
+        elapsed: "",
+        times: "",
+      };
+    }
+    try {
+      const response = await performAiRequest(
+        config,
+        buildAiSystemPrompt(question),
+        buildAiUserPrompt(question, text)
+      );
+      return {
+        ok: true,
+        status: "ai",
+        source: "ai",
+        provider: config.providerKey,
+        answer: response.answer,
+        message: "",
+        tag: `AI 解答 · ${config.label}`,
+        elapsed: response.elapsed,
+        times: "",
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        status: "error",
+        source: "ai",
+        provider: config.providerKey,
+        answer: "",
+        message: error instanceof Error ? error.message : String(error),
+        tag: "AI 请求失败",
+        elapsed: "",
+        times: "",
+      };
+    }
+  }
+
+  async function queryOneWithFallback(token, question, text) {
+    let bankResult;
+    if (!token) {
+      bankResult = {
+        ok: false,
+        status: "not_found",
+        answer: "",
+        message: "未配置言溪题库 Token",
+        tag: "未查询题库",
+        elapsed: "",
+        times: "",
+      };
+    } else {
+      try {
+        bankResult = await queryOne(token, question, text);
+      } catch (error) {
+        bankResult = {
+          ok: false,
+          status: "error",
+          answer: "",
+          message: error instanceof Error ? error.message : String(error),
+          tag: "题库请求失败",
+          elapsed: "",
+          times: "",
+        };
+      }
+    }
+    if (bankResult.ok || !aiFallbackCheckbox.checked) return bankResult;
+
+    const aiResult = await queryWithAi(question, text);
+    if (aiResult.ok) {
+      aiResult.bankMessage = bankResult.message || "";
+      return aiResult;
+    }
+    return {
+      ...aiResult,
+      message: bankResult.message
+        ? `${bankResult.message}；AI 回退失败：${aiResult.message}`
+        : `AI 回退失败：${aiResult.message}`,
+    };
+  }
+
+  function normalizeActionText(element) {
+    return String(element?.innerText || element?.textContent || element?.value || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function isUsableActionElement(element) {
+    if (!(element instanceof Element) || !element.isConnected) return false;
+    if (isOwnPanelNode(element)) return false;
+    if (element.disabled || element.getAttribute("aria-disabled") === "true") {
+      return false;
+    }
+    return isVisible(element);
+  }
+
+  function findActionElements(labels) {
+    const expected = new Set(labels.map((label) => label.toLowerCase()));
+    return Array.from(
+      document.querySelectorAll('button,[role="button"],a[href],input[type="button"],input[type="submit"]')
+    ).filter((element) => {
+      if (!isUsableActionElement(element)) return false;
+      const text = normalizeActionText(element);
+      return expected.has(text);
+    });
+  }
+
+  function findSubmitButtons() {
+    return findActionElements(SUBMIT_LABELS);
+  }
+
+  function findNextProblemButton() {
+    return (
+      findActionElements(["下一题", "下一題", "next", "next problem"])[0] || null
+    );
+  }
+
+  function findModalConfirmButton() {
+    const preferred = document.querySelector(
+      '[data-e2e="confirmModalConfirmBtn"]'
+    );
+    if (preferred && isUsableActionElement(preferred)) return preferred;
+    const modalRoots = Array.from(
+      document.querySelectorAll(
+        '[role="dialog"],[aria-modal="true"],[class*="modal"],[class*="Modal"]'
+      )
+    ).filter((element) => isVisible(element) && !isOwnPanelNode(element));
+    for (const root of modalRoots) {
+      const button = Array.from(
+        root.querySelectorAll('button,[role="button"]')
+      ).find((candidate) => {
+        if (!isUsableActionElement(candidate)) return false;
+        const text = normalizeActionText(candidate);
+        return ["确认", "确定", "confirm", "ok"].includes(text);
+      });
+      if (button) return button;
+    }
+    return null;
+  }
+
+  async function waitAndClickSubmitConfirmation(timeout = 3000) {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      const button = findModalConfirmButton();
+      if (button) {
+        button.click();
+        return true;
+      }
+      await wait(100);
+    }
+    return false;
+  }
+
+  function getDomSubmissionSnapshot() {
+    const dialogs = Array.from(
+      document.querySelectorAll(
+        '[role="dialog"],[aria-modal="true"],[class*="modal"],[class*="Modal"]'
+      )
+    )
+      .filter((element) => isVisible(element) && !isOwnPanelNode(element))
+      .map((element) => element.innerText || "")
+      .join("\n")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 1200);
+    const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ");
+    return {
+      dialogText: dialogs,
+      hasLastSubmissionLink: bodyText.includes("查看上次提交"),
+    };
+  }
+
+  function currentSnapshotConfirmsSubmission(previousSnapshot) {
+    const current = getDomSubmissionSnapshot();
+    const dialogChanged =
+      current.dialogText &&
+      current.dialogText !== previousSnapshot.dialogText &&
+      /(?:提交|评测|判题|答案|编译|运行|正确|错误|通过|pending|judging|accepted|wrong)/i.test(
+        current.dialogText
+      );
+    const lastLinkAppeared =
+      !previousSnapshot.hasLastSubmissionLink && current.hasLastSubmissionLink;
+    return Boolean(dialogChanged || lastLinkAppeared);
+  }
+
+  async function waitForDomSubmissionConfirmation(snapshot, timeout = 5000) {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      if (currentSnapshotConfirmsSubmission(snapshot)) return true;
+      await wait(120);
+    }
+    return false;
+  }
+
+  function postSubmitDelayMilliseconds() {
+    // 预留页面收起提交详情与题目标识轮询的少量开销，确保实际跳题仍落在 1–2 秒窗口内。
+    return 1000 + Math.floor(Math.random() * 601);
+  }
+
+  async function submitAndConfirmCurrentPage() {
+    const buttons = findSubmitButtons();
+    if (!buttons.length) {
+      return {
+        ok: false,
+        error:
+          "未找到可见且可用的“提交本题作答 / 提交”按钮，未执行自动提交",
+      };
+    }
+    if (buttons.length > 1) {
+      return {
+        ok: false,
+        error: `当前页面出现 ${buttons.length} 个提交按钮；为避免误提交，请切到单题模式后重试`,
+      };
+    }
+
+    const submitButton = buttons[0];
+    const networkBaseline = ptaNetworkMonitor.snapshot();
+    const domSnapshot = getDomSubmissionSnapshot();
+    submitButton.click();
+
+    let confirmationHandled = false;
+    let networkAck = null;
+    let domConfirmed = false;
+    const submitDeadline = performance.now() + 25000;
+    while (performance.now() < submitDeadline) {
+      if (!confirmationHandled) {
+        const confirmButton = findModalConfirmButton();
+        if (confirmButton) {
+          confirmButton.click();
+          confirmationHandled = true;
+        }
+      }
+      networkAck = ptaNetworkMonitor.getSubmissionResultSince(networkBaseline);
+      if (networkAck) break;
+      if (currentSnapshotConfirmsSubmission(domSnapshot)) {
+        domConfirmed = true;
+        break;
+      }
+      await wait(80);
+    }
+
+    if (networkAck && !networkAck.ok) {
+      return {
+        ok: false,
+        error: `${networkAck.error}；已停止自动跳题`,
+      };
+    }
+    if (!networkAck?.ok && !domConfirmed) {
+      domConfirmed = await waitForDomSubmissionConfirmation(domSnapshot, 4500);
+    }
+    if (!networkAck?.ok && !domConfirmed) {
+      return {
+        ok: false,
+        error:
+          "未检测到 PTA 提交接口的成功响应，且页面未出现提交成功/评测详情；已停止自动跳题",
+      };
+    }
+
+    const delayMs = postSubmitDelayMilliseconds();
+    setStatus(
+      `后台已接收提交${networkAck?.ok ? `（HTTP ${networkAck.status}）` : "（页面已确认）"}，等待 ${delayMs} 毫秒同步作答状态…`,
+      "loading"
+    );
+    await wait(delayMs);
+    return {
+      ok: true,
+      verifiedBy: networkAck?.ok ? "pta-api" : "page-state",
+      status: networkAck?.status || 0,
+      delayMs,
+    };
+  }
+
+  function currentProblemIdentity() {
+    try {
+      const url = new URL(location.href);
+      return (
+        url.searchParams.get("problemSetProblemId") ||
+        `${url.pathname}${url.search}`
+      );
+    } catch {
+      return location.href;
+    }
+  }
+
+  async function waitForExtractedQuestions(timeout = 12000) {
+    const deadline = performance.now() + timeout;
+    while (performance.now() < deadline) {
+      const extracted = extractProblems();
+      if (extracted.length) {
+        loadQuestionFromPage(true, true);
+        if (extractedQuestions.length) return true;
+      }
+      await wait(200);
+    }
+    return false;
+  }
+
+  async function closePtaViewModals() {
+    const modals = Array.from(document.querySelectorAll(".pc-modal")).filter(
+      (modal) => isVisible(modal) && !isOwnPanelNode(modal)
+    );
+    if (!modals.length) return;
+
+    for (const modal of modals) {
+      const closeButton =
+        modal.querySelector(
+          '[data-e2e$="Close"],button[aria-label*="关闭"],button[aria-label*="Close"],button[title*="关闭"],button[title*="Close"]'
+        ) ||
+        modal.querySelector(".pc-modal-container > div:first-child button");
+      if (closeButton && isUsableActionElement(closeButton)) {
+        closeButton.click();
+        continue;
+      }
+      modal.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          code: "Escape",
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    }
+    await wait(80);
+  }
+
+  async function advanceToNextProblem() {
+    await closePtaViewModals();
+    const nextButton = findNextProblemButton();
+    if (!nextButton) {
+      return {
+        ok: false,
+        reason: "no-next",
+        message: "未找到可用的“下一题”按钮，已停在当前页",
+      };
+    }
+
+    const previousIdentity = currentProblemIdentity();
+    const previousHref = location.href;
+    const previousTitle = document.title;
+    nextButton.click();
+
+    const deadline = performance.now() + 12000;
+    while (performance.now() < deadline) {
+      const changed =
+        currentProblemIdentity() !== previousIdentity ||
+        location.href !== previousHref ||
+        (document.title && document.title !== previousTitle);
+      if (changed) {
+        const ready = await waitForExtractedQuestions(10000);
+        if (!ready) {
+          return {
+            ok: false,
+            reason: "content-timeout",
+            message: "已点击下一题，但新题在 10 秒内未完成识别",
+          };
+        }
+        return {
+          ok: true,
+          identity: currentProblemIdentity(),
+        };
+      }
+      await wait(160);
+    }
+    return {
+      ok: false,
+      reason: "not-switched",
+      message: "已点击下一题，但未检测到题目标识或地址发生变化",
+    };
+  }
+
   async function queryOne(token, question, text) {
     const startedAt = performance.now();
     const sameAsExtracted = Boolean(question && text === question.text);
@@ -2817,13 +3856,22 @@
           ? " · 已自动填充"
           : " · 未自动填充"
         : "";
+      const submitSuffix = result.submit
+        ? result.submit.ok
+          ? " · 已提交"
+          : " · 未提交"
+        : "";
       tag.className = `answer-item-tag${
         result.fill ? (result.fill.ok ? " fill-ok" : " fill-warn") : ""
+      }${
+        result.submit ? (result.submit.ok ? " fill-ok" : " fill-warn") : ""
       }`;
       tag.textContent =
-        `${result.tag || (result.ok ? "找到答案" : "未找到答案")}${fillSuffix}`;
+        `${result.tag || (result.ok ? "找到答案" : "未找到答案")}${fillSuffix}${submitSuffix}`;
       if (result.fill && !result.fill.ok) {
         tag.title = result.fill.message || "未自动填充";
+      } else if (result.submit && !result.submit.ok) {
+        tag.title = result.submit.error || "未自动提交";
       }
       header.append(title, tag);
 
@@ -2840,6 +3888,9 @@
       }
       if (result.fill && !result.fill.ok) {
         parts.push(`未自动填充：${result.fill.message}`);
+      }
+      if (result.submit && !result.submit.ok) {
+        parts.push(`未自动提交：${result.submit.error}`);
       }
       text.textContent = parts.join("\n\n") || "本次查询没有返回可用内容。";
       item.append(header, text);
@@ -2930,12 +3981,20 @@
   async function askBank() {
     if (busyMode) return;
     saveToken();
+    persistAiProfile();
     const token = tokenInput.value;
     const question = questionInput.value.trim();
+    const aiConfig = getAiConfigFromForm();
+    const aiReady =
+      aiFallbackCheckbox.checked && !getAiConfigError(aiConfig);
 
-    if (!token) {
-      setStatus("请先填写言溪题库 Token。", "error");
-      tokenInput.focus();
+    if (!token && !aiReady) {
+      setStatus(
+        "请填写言溪题库 Token，或将 AI 回退接口配置完整后重试。",
+        "error"
+      );
+      if (aiFallbackCheckbox.checked) aiEndpointInput.focus();
+      else tokenInput.focus();
       return;
     }
     if (!question) {
@@ -2961,79 +4020,128 @@
     renderQuestionList();
     setQuestionState(questionId, "查询中", "loading");
     setStatus(
-      `正在查询“${title}”；如果进入 AI 搜题，通常需要等待几秒到几十秒。`,
+      `正在查询“${title}”；题库未命中时会按配置自动转给 AI，通常需要几秒到几十秒。`,
       "loading"
     );
 
-    let result;
     try {
-      result = await queryOne(token, activeQuestion, question);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      result = {
-        ok: false,
-        status: "error",
-        answer: "",
-        message,
-        tag: "请求失败",
-        elapsed: "",
-        times: "",
-      };
-    }
-
-    result.id = questionId;
-    result.title = title;
-    if (result.ok && autoFillCheckbox.checked && activeQuestion) {
-      result.fill = fillQuestionOnPage(activeQuestion, result.answer);
-    }
-    displayedResults = [result];
-    renderResults();
-
-    if (result.ok) {
-      const fillFailed = result.fill && !result.fill.ok;
-      const fillNote = result.fill
-        ? fillFailed
-          ? `自动填充未完成：${result.fill.message}。`
-          : `${result.fill.message}，请核对后再提交。`
-        : "内容仅供参考，请自行验证。";
-      setQuestionState(
-        questionId,
-        result.fill?.ok
-          ? "已填充"
-          : result.fill
-            ? "未填充"
-            : "待填充",
-        fillFailed ? "warn" : "ok"
-      );
-      setStatus(
-        `查询完成，用时 ${result.elapsed} 秒${result.times ? `，${result.times}` : ""}。${fillNote}`,
-        fillFailed ? "error" : "ok"
-      );
-    } else {
-      setQuestionState(
-        questionId,
-        result.status === "not_found"
-          ? "未找到"
-          : result.status === "service"
-            ? "有提示"
-            : "失败",
-        result.status === "error" ? "error" : "warn"
-      );
-      const suffix = result.times ? `（${result.times}）` : "";
-      if (result.status === "error") {
-        setStatus(
-          `查询失败：${result.message}。请检查网络、Token、题库余量以及 AI 搜题开关。`,
-          "error"
-        );
-      } else {
-        setStatus(`未得到参考内容：${result.message}${suffix}`, "error");
+      let result;
+      try {
+        result = await queryOneWithFallback(token, activeQuestion, question);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        result = {
+          ok: false,
+          status: "error",
+          answer: "",
+          message,
+          tag: "请求失败",
+          elapsed: "",
+          times: "",
+        };
       }
-    }
 
-    busyMode = "";
-    renderQuestionList();
-    refreshActionState();
-    playCompletionSound();
+      result.id = questionId;
+      result.title = title;
+      if (result.ok && autoFillCheckbox.checked && activeQuestion) {
+        result.fill = fillQuestionOnPage(activeQuestion, result.answer);
+      }
+      displayedResults = [result];
+      renderResults();
+
+      if (result.ok) {
+        const fillFailed = result.fill && !result.fill.ok;
+        const fillNote = result.fill
+          ? fillFailed
+            ? `自动填充未完成：${result.fill.message}。`
+            : `${result.fill.message}。`
+          : "内容仅供参考，请自行验证。";
+        const sourceNote =
+          result.source === "ai" && result.bankMessage
+            ? `题库未命中（${result.bankMessage}），已转 AI。`
+            : "";
+        setQuestionState(
+          questionId,
+          result.fill?.ok
+            ? "已填充"
+            : result.fill
+              ? "未填充"
+              : "待填充",
+          fillFailed ? "warn" : "ok"
+        );
+        let terminalStatus = `查询完成${result.tag ? `（${result.tag}）` : ""}，用时 ${result.elapsed} 秒${result.times ? `，${result.times}` : ""}。${sourceNote}${fillNote}`;
+        let terminalType = fillFailed ? "error" : "ok";
+
+        if (fillFailed) {
+          terminalStatus = `查询成功，但自动填充失败：${result.fill.message}。未继续自动提交。`;
+          terminalType = "error";
+        } else if (autoSubmitCheckbox.checked) {
+          if (!autoFillCheckbox.checked || !result.fill?.ok) {
+            result.submit = {
+              ok: false,
+              error: "自动提交需要先成功填充到页面，请开启“查询成功后自动填充”",
+            };
+            terminalStatus = result.submit.error;
+            terminalType = "error";
+          } else {
+            setQuestionState(questionId, "提交中", "loading");
+            setStatus(`“${title}”已填充，正在点击提交并等待后台确认…`, "loading");
+            result.submit = await submitAndConfirmCurrentPage();
+            if (!result.submit.ok) {
+              setQuestionState(questionId, "提交失败", "error");
+              terminalStatus = `自动提交未完成：${result.submit.error}`;
+              terminalType = "error";
+              renderResults();
+            } else {
+              setQuestionState(questionId, "已提交", "ok");
+              renderResults();
+              terminalStatus = `自动提交成功；后台确认后等待 ${result.submit.delayMs} 毫秒，作答状态已同步。`;
+              terminalType = "ok";
+              if (autoNextCheckbox.checked) {
+                setStatus("提交已确认，正在切换到下一题…", "loading");
+                result.navigation = await advanceToNextProblem();
+                renderResults();
+                if (result.navigation.ok) {
+                  terminalStatus = `自动提交成功；后台确认后等待 ${result.submit.delayMs} 毫秒，已切换到下一题。`;
+                  terminalType = "ok";
+                } else if (result.navigation.reason === "no-next") {
+                  terminalStatus = `自动提交成功；后台确认后等待 ${result.submit.delayMs} 毫秒。当前已是最后一题，未找到下一题按钮。`;
+                  terminalType = "ok";
+                } else {
+                  terminalStatus = `答案已提交并确认，但自动跳题失败：${result.navigation.message}`;
+                  terminalType = "error";
+                }
+              }
+            }
+          }
+        }
+        setStatus(terminalStatus, terminalType);
+      } else {
+        setQuestionState(
+          questionId,
+          result.status === "not_found"
+            ? "未找到"
+            : result.status === "service"
+              ? "有提示"
+              : "失败",
+          result.status === "error" ? "error" : "warn"
+        );
+        const suffix = result.times ? `（${result.times}）` : "";
+        if (result.status === "error") {
+          setStatus(
+            `查询失败：${result.message}。请检查网络、题库 Token 与 AI 接口配置。`,
+            "error"
+          );
+        } else {
+          setStatus(`未得到参考内容：${result.message}${suffix}`, "error");
+        }
+      }
+    } finally {
+      busyMode = "";
+      renderQuestionList();
+      refreshActionState();
+      playCompletionSound();
+    }
   }
 
   function wait(milliseconds) {
@@ -3041,7 +4149,7 @@
   }
 
   async function askSelected() {
-    if (busyMode === "batch") {
+    if (busyMode === "batch" || busyMode === "auto") {
       batchCancelRequested = true;
       refreshActionState();
       return;
@@ -3049,10 +4157,18 @@
     if (busyMode) return;
 
     saveToken();
+    persistAiProfile();
     const token = tokenInput.value;
-    if (!token) {
-      setStatus("请先填写言溪题库 Token。", "error");
-      tokenInput.focus();
+    const aiConfig = getAiConfigFromForm();
+    const aiReady =
+      aiFallbackCheckbox.checked && !getAiConfigError(aiConfig);
+    if (!token && !aiReady) {
+      setStatus(
+        "请填写言溪题库 Token，或将 AI 回退接口配置完整后重试。",
+        "error"
+      );
+      if (aiFallbackCheckbox.checked) aiEndpointInput.focus();
+      else tokenInput.focus();
       return;
     }
 
@@ -3089,7 +4205,7 @@
         const { question, text, rawLength } = queue[index];
         setQuestionState(question.id, "查询中", "loading");
         setStatus(
-          `正在批量查询 ${index + 1}/${queue.length}：${question.title}…`,
+          `正在处理 ${index + 1}/${queue.length}：${question.title}（题库未命中会自动转 AI）…`,
           "loading"
         );
 
@@ -3116,7 +4232,7 @@
           };
         } else {
           try {
-            result = await queryOne(token, question, text);
+            result = await queryOneWithFallback(token, question, text);
           } catch (error) {
             result = {
               ok: false,
@@ -3190,9 +4306,39 @@
           "error"
         );
       } else {
+        let finalNote = "请逐项核对后再提交。";
+        let finalType = shouldAutofill && fillSkipped ? "error" : "ok";
+        if (autoSubmitCheckbox.checked) {
+          if (!shouldAutofill || filled !== queue.length) {
+            finalNote =
+              "自动提交已开启，但并非所有题都已成功填充，未执行自动提交。";
+            finalType = "error";
+          } else {
+            setStatus("全部答案已填充，正在提交并等待后台确认…", "loading");
+            const submit = await submitAndConfirmCurrentPage();
+            if (!submit.ok) {
+              finalNote = `自动提交未完成：${submit.error}`;
+              finalType = "error";
+            } else {
+              finalNote = `自动提交成功；后台确认后等待 ${submit.delayMs} 毫秒，作答状态已同步。`;
+              finalType = "ok";
+              if (autoNextCheckbox.checked) {
+                const navigation = await advanceToNextProblem();
+                if (navigation.ok) {
+                  finalNote = `自动提交成功；后台确认后等待 ${submit.delayMs} 毫秒，已切换到下一题。`;
+                } else if (navigation.reason === "no-next") {
+                  finalNote = `自动提交成功；后台确认后等待 ${submit.delayMs} 毫秒。未找到下一题，流程结束。`;
+                } else {
+                  finalNote = `答案已提交并确认，但自动跳题失败：${navigation.message}`;
+                  finalType = "error";
+                }
+              }
+            }
+          }
+        }
         setStatus(
-          `批量查询完成：已获取全部 ${succeeded} 道题的参考内容。${fillSummary}请逐项核对后再提交。`,
-          shouldAutofill && fillSkipped ? "error" : "ok"
+          `批量任务完成：已获取全部 ${succeeded} 道题的参考内容。${fillSummary}${finalNote}`,
+          finalType
         );
       }
     } finally {
@@ -3202,6 +4348,228 @@
       renderQuestionList();
       refreshActionState();
       playCompletionSound();
+    }
+  }
+
+  async function runAutoTask() {
+    if (busyMode === "auto") {
+      batchCancelRequested = true;
+      refreshActionState();
+      setStatus("已请求停止：将等当前题的提交确认和 1–2 秒同步等待完成后停止。", "info");
+      return;
+    }
+    if (busyMode) return;
+    if (!autoSubmitCheckbox.checked || !autoNextCheckbox.checked) {
+      setStatus(
+        "连续自动答题需要同时开启“自动提交”和“提交后自动下一题”。",
+        "error"
+      );
+      return;
+    }
+
+    saveToken();
+    persistAiProfile();
+    const token = tokenInput.value;
+    const aiConfig = getAiConfigFromForm();
+    const aiReady =
+      aiFallbackCheckbox.checked && !getAiConfigError(aiConfig);
+    if (!token && !aiReady) {
+      setStatus(
+        "自动答题需要可用的题库 Token，或完整配置 AI 回退接口。",
+        "error"
+      );
+      return;
+    }
+
+    const currentProblems = extractProblems();
+    if (!currentProblems.length) {
+      await waitForExtractedQuestions(3000);
+    } else {
+      loadQuestionFromPage(true, true);
+    }
+    if (
+      !extractedQuestions.length ||
+      !extractedQuestions.some(
+        (question) => question.element?.isConnected && isVisible(question.element)
+      )
+    ) {
+      setStatus(
+        "当前页面未识别到题目，不能启动平台提交/跳题流程。请先等待题目加载或点击“重新读取”。",
+        "error"
+      );
+      return;
+    }
+
+    primeCompletionSound();
+    rememberActiveDraft();
+    busyMode = "auto";
+    batchCancelRequested = false;
+    activeBatchTotal = 0;
+    renderQuestionList();
+
+    let submittedCount = 0;
+    let stopType = "info";
+    let finalMessage = "自动答题已停止。";
+    const maxQuestions = 100;
+
+    try {
+      for (let round = 0; round < maxQuestions; round += 1) {
+        if (batchCancelRequested) {
+          finalMessage = `已停止自动答题：本次已提交并确认 ${submittedCount} 道题。`;
+          stopType = submittedCount ? "ok" : "info";
+          break;
+        }
+
+        let question = extractedQuestions.find(
+          (item) => item.id === activeQuestionId
+        );
+        if (!question) {
+          question =
+            bestVisibleQuestion(extractedQuestions) ||
+            extractedQuestions[0] ||
+            null;
+        }
+        if (!question) {
+          finalMessage = `自动答题停止：第 ${round + 1} 题未识别到题干。`;
+          stopType = "error";
+          break;
+        }
+
+        const rawText = getQuestionDraft(question);
+        const text = rawText.trim();
+        if (!text) {
+          setQuestionState(question.id, "题目为空", "error");
+          finalMessage = `自动答题停止：“${question.title}”题干为空。`;
+          stopType = "error";
+          break;
+        }
+        if (rawText.length > 20000) {
+          setQuestionState(question.id, "题干过长", "error");
+          finalMessage = `自动答题停止：“${question.title}”超过 20000 字。`;
+          stopType = "error";
+          break;
+        }
+
+        setQuestionState(question.id, "查询/AI中", "loading");
+        setStatus(
+          `自动答题第 ${round + 1} 题：正在查询“${question.title}”（题库未命中会自动转 AI）…`,
+          "loading"
+        );
+        const result = await queryOneWithFallback(token, question, text);
+        result.id = question.id;
+        result.title = question.title;
+        displayedResults = [result];
+        renderResults();
+
+        if (!result.ok) {
+          setQuestionState(question.id, "无可用答案", "error");
+          finalMessage = `自动答题停止：第 ${round + 1} 题未获得可用答案（${result.message}）。`;
+          stopType = "error";
+          break;
+        }
+
+        result.fill = fillQuestionOnPage(question, result.answer);
+        renderResults();
+        if (!result.fill.ok) {
+          setQuestionState(question.id, "填充失败", "error");
+          finalMessage = `自动答题停止：答案填充失败（${result.fill.message}）。`;
+          stopType = "error";
+          break;
+        }
+
+        setQuestionState(question.id, "提交中", "loading");
+        setStatus(
+          `“${question.title}”已由${result.tag || "参考接口"}生成并填充，正在提交并确认后台记录…`,
+          "loading"
+        );
+        result.submit = await submitAndConfirmCurrentPage();
+        renderResults();
+        if (!result.submit.ok) {
+          setQuestionState(question.id, "提交失败", "error");
+          finalMessage = `自动答题停止：自动提交未完成（${result.submit.error}）。`;
+          stopType = "error";
+          break;
+        }
+
+        submittedCount += 1;
+        setQuestionState(question.id, "已提交", "ok");
+        renderResults();
+        finalMessage = `自动答题完成：共提交并确认 ${submittedCount} 道题。`;
+        stopType = "ok";
+
+        if (batchCancelRequested) {
+          finalMessage = `已停止自动答题：当前题已提交并确认，本次共完成 ${submittedCount} 道。`;
+          break;
+        }
+
+        setStatus(
+          `后台已确认第 ${submittedCount} 题，等待 ${result.submit.delayMs} 毫秒后切换下一题…`,
+          "loading"
+        );
+        const navigation = await advanceToNextProblem();
+        if (navigation.ok) {
+          renderQuestionList();
+          refreshActionState();
+          continue;
+        }
+        if (navigation.reason === "no-next") {
+          finalMessage = `自动答题完成：共提交并确认 ${submittedCount} 道题，已到最后一题。`;
+          stopType = "ok";
+          break;
+        }
+        finalMessage = `自动答题停止：第 ${submittedCount} 题已提交，但切换下一题失败（${navigation.message}）。`;
+        stopType = "error";
+        break;
+      }
+
+      if (
+        submittedCount >= maxQuestions &&
+        !batchCancelRequested &&
+        stopType === "ok"
+      ) {
+        finalMessage = `已达到单次自动答题上限 ${maxQuestions} 道，请确认是否需要继续。`;
+      }
+      setStatus(finalMessage, stopType);
+    } catch (error) {
+      setStatus(
+        `自动答题异常停止：${error instanceof Error ? error.message : String(error)}`,
+        "error"
+      );
+    } finally {
+      busyMode = "";
+      batchCancelRequested = false;
+      renderQuestionList();
+      refreshActionState();
+      playCompletionSound();
+    }
+  }
+
+  async function testAiConnection() {
+    if (busyMode) return;
+    persistAiProfile();
+    const config = getAiConfigFromForm();
+    const configError = getAiConfigError(config);
+    if (configError) {
+      setStatus(`AI 接口配置不完整：${configError}`, "error");
+      return;
+    }
+    setStatus(`正在测试 ${config.label} · ${config.model}…`, "loading");
+    try {
+      const result = await performAiRequest(
+        config,
+        "你是接口连通性测试助手。只回复 OK，不要输出其他内容。",
+        "连通性测试：只回复 OK。"
+      );
+      const preview = result.answer.replace(/\s+/g, " ").slice(0, 80);
+      setStatus(
+        `AI 接口测试成功（${config.label} · ${config.model}），用时 ${result.elapsed} 秒，返回：${preview}`,
+        "ok"
+      );
+    } catch (error) {
+      setStatus(
+        `AI 接口测试失败：${error instanceof Error ? error.message : String(error)}`,
+        "error"
+      );
     }
   }
 
@@ -3299,6 +4667,39 @@
   });
   tokenInput.addEventListener("change", saveToken);
 
+  aiProviderSelect.addEventListener("change", () => {
+    persistAiProfile(activeAiProfileKey);
+    activeAiProfileKey = currentAiProviderKey();
+    GM_setValue(STORAGE.aiProvider, activeAiProfileKey);
+    applyAiProfile(activeAiProfileKey);
+    setStatus(
+      `已切换 AI 接口为 ${getAiConfigFromForm().label}；地址、模型和 Key 按服务商分别保存在本机。`,
+      "info"
+    );
+  });
+
+  for (const input of [aiEndpointInput, aiModelInput, aiKeyInput]) {
+    input.addEventListener("change", () => persistAiProfile(activeAiProfileKey));
+  }
+
+  toggleAiKeyButton.addEventListener("click", () => {
+    const showing = aiKeyInput.type === "text";
+    aiKeyInput.type = showing ? "password" : "text";
+    toggleAiKeyButton.textContent = showing ? "显示" : "隐藏";
+  });
+
+  aiFallbackCheckbox.addEventListener("change", () => {
+    GM_setValue(STORAGE.aiFallback, aiFallbackCheckbox.checked);
+    setStatus(
+      aiFallbackCheckbox.checked
+        ? "已开启 AI 回退：言溪题库未命中时会调用当前配置的 AI 接口。"
+        : "已关闭 AI 回退：只使用言溪题库。",
+      "info"
+    );
+  });
+
+  testAiButton.addEventListener("click", testAiConnection);
+
   questionInput.addEventListener("input", () => {
     if (activeQuestionId) {
       questionDrafts.set(activeQuestionId, questionInput.value);
@@ -3364,6 +4765,7 @@
 
   askButton.addEventListener("click", askBank);
   askAllButton.addEventListener("click", askSelected);
+  autoRunButton.addEventListener("click", runAutoTask);
   autoFillCheckbox.addEventListener("change", () => {
     GM_setValue(STORAGE.autofill, autoFillCheckbox.checked);
     setStatus(
@@ -3371,6 +4773,28 @@
         ? "已开启：查询成功后会尝试把参考内容填充到页面。"
         : "已关闭自动填充：仍可查询后点击“填充当前题”。",
       "info"
+    );
+  });
+  autoSubmitCheckbox.addEventListener("change", () => {
+    GM_setValue(STORAGE.autoSubmit, autoSubmitCheckbox.checked);
+    refreshActionState();
+    setStatus(
+      autoSubmitCheckbox.checked
+        ? "已开启自动提交：点击答题后会先填充，再点击平台提交并确认后台响应。"
+        : "已关闭自动提交：只查询和填充，不操作平台提交。",
+      autoSubmitCheckbox.checked ? "ok" : "info"
+    );
+  });
+  autoNextCheckbox.addEventListener("change", () => {
+    GM_setValue(STORAGE.autoNext, autoNextCheckbox.checked);
+    refreshActionState();
+    setStatus(
+      autoNextCheckbox.checked
+        ? autoSubmitCheckbox.checked
+          ? "已开启自动下一题：提交确认并等待 1–2 秒后切换。可点击“自动答题”连续执行。"
+          : "已开启自动下一题；还需开启“自动提交”才能执行跳题和连续自动答题。"
+        : "已关闭提交后自动下一题。",
+      autoSubmitCheckbox.checked || !autoNextCheckbox.checked ? "ok" : "info"
     );
   });
   completionSoundCheckbox.addEventListener("change", () => {
